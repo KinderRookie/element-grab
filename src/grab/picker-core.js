@@ -5,6 +5,8 @@
 //  - React fiber reads go through bridge.getReactMetadata (they need the page's MAIN world)
 //  - hit-testing ignores the extension's own UI via bridge.isOwnElement
 //  - the caller re-slots the host before the extension UI host (see browser-api.ts)
+//  - bridge.delegateHit lets the caller resolve a hit inside an iframe and draw its box with
+//    showDelegatedHighlight; describeElement exposes the hover label for the frame side
 //  - host id / selection marker attribute renamed
 /* eslint-disable */
 // @ts-nocheck
@@ -610,21 +612,24 @@ export function installPicker(bridge) {
 
   var currentEl = null;
 
+  function hideHighlight() {
+    highlightBox.style.display = 'none';
+    hoverLabel.style.display = 'none';
+  }
+
   function updateHighlight(el) {
     if (!el || el === document.documentElement || el === document.body) {
-      highlightBox.style.display = 'none';
-      hoverLabel.style.display = 'none';
+      hideHighlight();
       currentEl = null;
       return;
     }
     currentEl = el;
-    var rect = el.getBoundingClientRect();
-    highlightBox.style.left = rect.x + 'px';
-    highlightBox.style.top = rect.y + 'px';
-    highlightBox.style.width = rect.width + 'px';
-    highlightBox.style.height = rect.height + 'px';
-    highlightBox.style.display = 'block';
+    var described = describeElement(el);
+    drawHighlight(described.rect, described.label);
+  }
 
+  function describeElement(el) {
+    var rect = el.getBoundingClientRect();
     var tag = el.tagName.toLowerCase();
     var role = el.getAttribute('role');
     var text = getBoundedText(el, 40);
@@ -635,11 +640,24 @@ export function installPicker(bridge) {
     if (role) parts.push('role=' + role);
     if (text) parts.push('"' + text + '"');
     parts.push(w + 'x' + h);
-    hoverLabel.textContent = parts.join('  ');
+    return {
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      label: parts.join('  ')
+    };
+  }
 
-    var labelY = rect.bottom + 6;
+  function drawHighlight(rect, label) {
+    highlightBox.style.left = rect.x + 'px';
+    highlightBox.style.top = rect.y + 'px';
+    highlightBox.style.width = rect.width + 'px';
+    highlightBox.style.height = rect.height + 'px';
+    highlightBox.style.display = 'block';
+
+    hoverLabel.textContent = label;
+
+    var labelY = rect.y + rect.height + 6;
     if (labelY + 28 > window.innerHeight) {
-      labelY = rect.top - 28;
+      labelY = rect.y - 28;
     }
     hoverLabel.style.left = Math.max(4, rect.x) + 'px';
     hoverLabel.style.top = labelY + 'px';
@@ -652,6 +670,8 @@ export function installPicker(bridge) {
     var el = document.elementFromPoint(e.clientX, e.clientY);
     host.style.pointerEvents = 'all';
     if (el && !bridge.isOwnElement(el)) {
+      // An iframe the caller can see into draws its own box via showDelegatedHighlight.
+      if (bridge.delegateHit && bridge.delegateHit(el, e.clientX, e.clientY)) return;
       requestAnimationFrame(function() { updateHighlight(el); });
     }
   }
@@ -700,7 +720,17 @@ export function installPicker(bridge) {
   var api = {
     host: host,
     extractPayload: extractPayload,
+    describeElement: describeElement,
     getCurrentElement: function() { return currentEl; },
+    // Outline a box the caller measured inside an iframe; null hides the outline. Clears the
+    // current element, so the caller owns the selection until the next own hit.
+    showDelegatedHighlight: function(rect, label) {
+      currentEl = null;
+      if (rect) drawHighlight(rect, label);
+      else hideHighlight();
+    },
+    // Re-run the hit-test's fallback: outline the element itself (an iframe nobody answered for).
+    highlightElement: function(el) { updateHighlight(el); },
     // Release pointer events while preserving the selection outline for the copy menu.
     freezeHighlight: function(selectionId) {
       host.removeEventListener('mousemove', onPointerMove);

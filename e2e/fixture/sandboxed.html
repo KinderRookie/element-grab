@@ -1,0 +1,21 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Sandboxed frame fixture</title>
+    <style>
+      body { font: 16px/1.4 system-ui; margin: 24px; background: #fafafa; }
+      /* Border and padding shift the frame's content box: hit-testing must account for both. */
+      iframe { width: 640px; height: 360px; border: 7px solid #999; padding: 5px; }
+    </style>
+  </head>
+  <body>
+    <h1 id="outer-title">Host page</h1>
+    <!-- Like kdoc: rendered in a sandbox without allow-same-origin, so the frame's origin is opaque. -->
+    <iframe
+      id="doc-frame"
+      src="/sandboxed-frame.html"
+      sandbox="allow-scripts allow-forms allow-popups"
+    ></iframe>
+  </body>
+</html>

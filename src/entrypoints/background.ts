@@ -6,6 +6,8 @@ import type {
   BackgroundRequest,
   CaptureVisibleTabResponse,
   ElementGrabCommand,
+  FrameCall,
+  FrameCallResponse,
   ShortcutsResponse
 } from '@/lib/messages'
 import type { BrowserPageAnnotation } from '@/shared/browser-grab-types'
@@ -93,6 +95,66 @@ async function invoke(tab: chrome.tabs.Tab | undefined, command: ElementGrabComm
   }
 }
 
+// Pairing a parent's iframe element with a frameId: the parent posts a token into the frame,
+// the frame's agent registers it here, and the parent's resolve call picks up the sender's
+// frameId. Either side may arrive first.
+const FRAME_RESOLVE_TIMEOUT_MS = 500
+const registeredFrames = new Map<string, number>()
+const frameWaiters = new Map<string, (frameId: number | null) => void>()
+
+function registerFrame(key: string, frameId: number): void {
+  const waiter = frameWaiters.get(key)
+  if (waiter) {
+    waiter(frameId)
+    return
+  }
+  registeredFrames.set(key, frameId)
+  setTimeout(() => registeredFrames.delete(key), FRAME_RESOLVE_TIMEOUT_MS * 4)
+}
+
+function resolveFrame(key: string): Promise<number | null> {
+  const frameId = registeredFrames.get(key)
+  if (frameId !== undefined) {
+    registeredFrames.delete(key)
+    return Promise.resolve(frameId)
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => settle(null), FRAME_RESOLVE_TIMEOUT_MS)
+    function settle(value: number | null): void {
+      clearTimeout(timer)
+      frameWaiters.delete(key)
+      resolve(value)
+    }
+    frameWaiters.set(key, settle)
+  })
+}
+
+/**
+ * Puts the frame agent in every subframe this extension may script. With activeTab that is the
+ * frames on the tab's own origin, sandboxed ones included; other sites' frames are skipped.
+ */
+async function prepareFrames(tabId: number): Promise<void> {
+  const target = { tabId, allFrames: true }
+  await chrome.scripting
+    .executeScript({ target, files: ['/react-probe.js'], world: 'MAIN' })
+    .catch(() => {})
+  await chrome.scripting.executeScript({ target, files: ['/frame-agent.js'] }).catch(() => {})
+}
+
+async function callFrame(tabId: number, frameId: number, call: FrameCall): Promise<FrameCallResponse> {
+  try {
+    const value = await chrome.tabs.sendMessage(
+      tabId,
+      { type: 'element-grab:frame-call', call },
+      { frameId }
+    )
+    // A frame without an agent can still hold the top's listener-less page: no answer at all.
+    return value === undefined ? { ok: false } : { ok: true, value }
+  } catch {
+    return { ok: false }
+  }
+}
+
 async function getShortcuts(): Promise<ShortcutsResponse> {
   const commands = await chrome.commands.getAll()
   const byName = new Map(commands.map((command) => [command.name, command.shortcut ?? '']))
@@ -132,6 +194,23 @@ async function handleRequest(
     }
     case 'element-grab:get-shortcuts':
       return getShortcuts()
+    case 'element-grab:frames-prepare':
+      await prepareFrames(tab.id)
+      return true
+    case 'element-grab:frame-register':
+      if (sender.frameId !== undefined && sender.frameId !== 0) {
+        registerFrame(`${tab.id}:${request.token}`, sender.frameId)
+      }
+      return true
+    case 'element-grab:frame-resolve':
+      return resolveFrame(`${tab.id}:${request.token}`)
+    case 'element-grab:frame-call':
+      return callFrame(tab.id, request.frameId, request.call)
+    case 'element-grab:frame-moved':
+      await chrome.tabs
+        .sendMessage(tab.id, { type: 'element-grab:frame-moved' }, { frameId: 0 })
+        .catch(() => {})
+      return true
   }
 }
 

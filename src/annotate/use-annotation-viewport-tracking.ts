@@ -2,6 +2,7 @@
 // page is our own window, so scroll/resize can be observed directly and the frozen selection
 // (marked by the picker's selected attribute) re-measured each frame something moves.
 import { useEffect, type Dispatch, type SetStateAction } from 'react'
+import { getDelegatedSelectionRect, onDelegatedSelectionMoved } from '@/grab/browser-api'
 import {
   applyBrowserAnnotationViewportReport,
   type BrowserOverlayViewport
@@ -30,7 +31,12 @@ export function useAnnotationViewportTracking({
       const selected = pendingAnnotation
         ? document.querySelector(`[${BROWSER_GRAB_SELECTED_ATTRIBUTE}]`)
         : null
-      const rect = selected?.getBoundingClientRect()
+      // A selection inside an iframe has no marker in this document; its frame reports the box.
+      const rect = selected
+        ? selected.getBoundingClientRect()
+        : pendingAnnotation
+          ? getDelegatedSelectionRect()
+          : null
       setBrowserOverlayViewport((current) =>
         applyBrowserAnnotationViewportReport(current, {
           scrollX: window.scrollX,
@@ -50,8 +56,10 @@ export function useAnnotationViewportTracking({
     // Capture scrolls so nested scroll containers move the card too.
     window.addEventListener('scroll', bump, true)
     window.addEventListener('resize', bump)
+    const unsubscribe = onDelegatedSelectionMoved(bump)
     bump()
     return () => {
+      unsubscribe()
       window.removeEventListener('scroll', bump, true)
       window.removeEventListener('resize', bump)
       if (frame !== null) {

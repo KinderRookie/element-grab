@@ -11,7 +11,9 @@ import type {
   BrowserGrabResult,
   BrowserSetGrabModeResult
 } from '@/shared/browser-grab-types'
+import type { ContentMessage } from '@/lib/messages'
 import { clampGrabPayload } from './browser-grab-payload'
+import { FrameDelegator, isFrameElement, isKnownUnreachable, resetFrameIds } from './frame-delegation'
 import { installPicker, type PickerApi } from './picker-core'
 import { getReactMetadataViaMainWorld } from './react-bridge'
 import { getUiHost, isOwnElement, registerOwnHost } from './own-ui'
@@ -20,6 +22,143 @@ import { captureSelectionScreenshot } from './screenshot'
 let picker: PickerApi | null = null
 let unregisterPickerHost: (() => void) | null = null
 let activeOp: { opId: string; settle: (result: BrowserGrabResult) => void } | null = null
+
+// ---------------------------------------------------------------------------
+// Hits inside iframes (see frame-delegation.ts)
+// ---------------------------------------------------------------------------
+
+const frames = new FrameDelegator()
+/** The element the picker last hit in this document; an iframe while delegating. */
+let lastHit: Element | null = null
+/** At most one hover in flight to a frame; the latest pointer position waits behind it. */
+let frameHover: Promise<void> | null = null
+let queuedFrameHover: { frame: Element; x: number; y: number } | null = null
+/** The selection's live box while it is frozen inside a frame. */
+let delegatedSelectionRect: BrowserGrabRect | null = null
+let stopDelegatedTracking: (() => void) | null = null
+const delegatedSelectionListeners = new Set<() => void>()
+
+function delegateHit(el: Element, x: number, y: number): boolean {
+  lastHit = el
+  if (!isFrameElement(el) || isKnownUnreachable(el)) {
+    frames.leave()
+    return false
+  }
+  queuedFrameHover = { frame: el, x, y }
+  frameHover ??= drainFrameHovers()
+  return true
+}
+
+async function drainFrameHovers(): Promise<void> {
+  try {
+    while (queuedFrameHover) {
+      const { frame, x, y } = queuedFrameHover
+      queuedFrameHover = null
+      if (!isFrameElement(frame)) {
+        continue
+      }
+      const result = await frames.hover(frame, x, y)
+      const grab = picker
+      // The pointer moved on to another element (or the picker went away) meanwhile.
+      if (!grab || lastHit !== frame || result.kind === 'stale') {
+        continue
+      }
+      if (result.kind === 'hit') {
+        grab.showDelegatedHighlight(result.hit.rect, result.hit.label)
+      } else if (result.kind === 'empty') {
+        grab.showDelegatedHighlight(null, '')
+      } else {
+        grab.highlightElement(frame)
+      }
+    }
+  } finally {
+    frameHover = null
+  }
+}
+
+/** Waits for the pointer's latest frame hover, so a fast click picks what it is over. */
+async function settleFrameHover(): Promise<void> {
+  while (frameHover) {
+    await frameHover
+  }
+}
+
+/** The hovered element's payload, whether it lives in this document or in a frame. */
+async function extractCurrent(grab: PickerApi): Promise<BrowserGrabPayload | null> {
+  await settleFrameHover()
+  const el = grab.getCurrentElement()
+  if (el) {
+    return grab.extractPayload(el)
+  }
+  return frames.active ? frames.extract() : null
+}
+
+async function refreshDelegatedSelection(): Promise<void> {
+  const hit = await frames.rect()
+  delegatedSelectionRect = hit?.rect ?? null
+  picker?.showDelegatedHighlight(hit?.rect ?? null, hit?.label ?? '')
+  for (const listener of delegatedSelectionListeners) {
+    listener()
+  }
+}
+
+/** Keeps a selection frozen inside a frame outlined while either document scrolls. */
+function trackDelegatedSelection(): void {
+  let frame = 0
+  const schedule = (): void => {
+    if (!frame) {
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        void refreshDelegatedSelection()
+      })
+    }
+  }
+  const onMessage = (message: ContentMessage): void => {
+    if (message?.type === 'element-grab:frame-moved') {
+      schedule()
+    }
+  }
+  chrome.runtime.onMessage.addListener(onMessage)
+  window.addEventListener('scroll', schedule, true)
+  window.addEventListener('resize', schedule)
+  void frames.track(true)
+  void refreshDelegatedSelection()
+  stopDelegatedTracking = () => {
+    chrome.runtime.onMessage.removeListener(onMessage)
+    window.removeEventListener('scroll', schedule, true)
+    window.removeEventListener('resize', schedule)
+    if (frame) {
+      cancelAnimationFrame(frame)
+    }
+  }
+}
+
+function resetFrames(): void {
+  stopDelegatedTracking?.()
+  stopDelegatedTracking = null
+  delegatedSelectionRect = null
+  queuedFrameHover = null
+  lastHit = null
+  frames.reset()
+}
+
+/** Live box of a selection frozen inside an iframe, which the DOM marker cannot find. */
+export function getDelegatedSelectionRect(): BrowserGrabRect | null {
+  return delegatedSelectionRect
+}
+
+export function onDelegatedSelectionMoved(listener: () => void): () => void {
+  delegatedSelectionListeners.add(listener)
+  return () => delegatedSelectionListeners.delete(listener)
+}
+
+/** Keys go to the focused document: pull focus out of an iframe so C, S and Esc reach us. */
+function takeFocusFromFrame(): void {
+  const active = document.activeElement
+  if (isFrameElement(active)) {
+    active.blur()
+  }
+}
 
 function teardown(): void {
   // Settle the outstanding await before removing grab state.
@@ -31,6 +170,7 @@ function teardown(): void {
   picker = null
   unregisterPickerHost?.()
   unregisterPickerHost = null
+  resetFrames()
 }
 
 /** The picker's host element while armed, for callers that need to keep it out of captures. */
@@ -55,9 +195,12 @@ export const browserApi = {
     cancelActiveOp()
     teardown()
     try {
+      resetFrameIds()
+      takeFocusFromFrame()
       picker = installPicker({
         getReactMetadata: getReactMetadataViaMainWorld,
-        isOwnElement
+        isOwnElement,
+        delegateHit
       })
       unregisterPickerHost = registerOwnHost(picker.host)
       // Both hosts sit at the maximum z-index, like Orca's picker, so tree order breaks ties:
@@ -96,17 +239,12 @@ export const browserApi = {
         return
       }
 
-      const finish = (el: Element | null, isContextMenu: boolean): void => {
+      const finish = async (isContextMenu: boolean): Promise<void> => {
         grab.host.removeEventListener('click', onClick, true)
         grab.host.removeEventListener('contextmenu', onContext, true)
-        if (!el) {
-          grab.cleanup()
-          settle({ opId, kind: 'cancelled', reason: 'user' })
-          return
-        }
-        let rawPayload: BrowserGrabPayload
+        let rawPayload: BrowserGrabPayload | null
         try {
-          rawPayload = grab.extractPayload(el)
+          rawPayload = await extractCurrent(grab)
         } catch (error) {
           grab.cleanup()
           settle({
@@ -116,8 +254,20 @@ export const browserApi = {
           })
           return
         }
+        if (picker !== grab) {
+          // Grab was cancelled or re-armed while a frame was answering.
+          return
+        }
+        if (!rawPayload) {
+          grab.cleanup()
+          settle({ opId, kind: 'cancelled', reason: 'user' })
+          return
+        }
         // Keep the selected element outlined while the UI shows its copy menu.
         grab.freezeHighlight(rawPayload.page.capturedAt)
+        if (!grab.getCurrentElement() && frames.active) {
+          trackDelegatedSelection()
+        }
         const payload = clampGrabPayload(rawPayload)
         if (!payload) {
           settle({ opId, kind: 'error', reason: 'Guest returned invalid payload structure' })
@@ -130,7 +280,7 @@ export const browserApi = {
         e.preventDefault()
         e.stopPropagation()
         e.stopImmediatePropagation()
-        finish(grab!.getCurrentElement(), false)
+        void finish(false)
       }
 
       function onContext(e: MouseEvent): void {
@@ -138,7 +288,7 @@ export const browserApi = {
         e.preventDefault()
         e.stopPropagation()
         e.stopImmediatePropagation()
-        finish(grab!.getCurrentElement(), true)
+        void finish(true)
       }
 
       grab.host.addEventListener('click', onClick, true)
@@ -170,12 +320,15 @@ export const browserApi = {
 
   /** Extract without ending grab mode, so shortcut copy can keep selecting. */
   async extractHoverPayload(_args?: { browserPageId?: string }): Promise<BrowserExtractHoverResult> {
-    const el = picker?.getCurrentElement()
-    if (!picker || !el) {
+    if (!picker) {
       return { ok: false, reason: 'no-element' }
     }
     try {
-      const payload = clampGrabPayload(picker.extractPayload(el))
+      const raw = await extractCurrent(picker)
+      if (!raw) {
+        return { ok: false, reason: 'no-element' }
+      }
+      const payload = clampGrabPayload(raw)
       return payload ? { ok: true, payload } : { ok: false, reason: 'invalid-payload' }
     } catch {
       return { ok: false, reason: 'extract-failed' }
