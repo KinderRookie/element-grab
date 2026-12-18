@@ -1,153 +1,193 @@
 // Ported from Orca (MIT, (c) 2026 Lovecast Inc.): browser-pane/annotate/browser-page-annotation-tray.tsx.
-// The agent "Send" menu is dropped: the extension has no agent to deliver to, so Copy is the hand-off.
 import { ImeTextarea } from '@/lib/ime-text-field'
-import { useEffect, useState } from 'react'
-import { ChevronDown, ChevronRight, CircleCheck, Copy, Pencil, Trash2 } from 'lucide-react'
+import { useState } from 'react'
+import {
+  ChevronDown,
+  ChevronRight,
+  CircleCheck,
+  Copy,
+  Image as ImageIcon,
+  Pencil,
+  Trash2
+} from 'lucide-react'
 import { Button } from '@/ui/primitives/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/ui/primitives/collapsible'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/ui/primitives/tooltip'
 import { ToggleGroup, ToggleGroupItem } from '@/ui/primitives/toggle-group'
 import { isScreenSubmitShortcut } from '@/lib/screen-submit-shortcut'
-import { translate } from '@/i18n/i18n'
+import { useTranslate } from '@/i18n/use-translate'
 import {
+  getBrowserAnnotationPayloads,
   GRAB_BUDGET,
   type BrowserAnnotationIntent,
   type BrowserPageAnnotation
 } from '@/shared/browser-grab-types'
-import { BROWSER_ANNOTATION_INTENT_OPTIONS } from '@/annotate/browser-annotation-geometry'
+import { BROWSER_ANNOTATION_INTENT_OPTIONS } from './browser-annotation-geometry'
+import { browserAnnotationCopyTooltip } from './BrowserAnnotationSendMenuContent'
+import { BrowserAnnotationSendMenu } from './BrowserAnnotationSendMenu'
+import { useClearNotesConfirm } from './notes-copy-clear'
 import { browserAnnotationMatchesPageUrl } from './browser-annotation-page-url'
+import { useBrowserAnnotationImages } from './use-browser-annotation-images'
+import { BrowserAnnotationImageStrip } from './browser-annotation-image-strip'
+import type { BrowserPageAnnotationTrayProps } from './browser-page-types'
+import { useAnnotationTrayReveal } from './use-annotation-tray-reveal'
 
 export function BrowserPageAnnotationTray({
+  revealSignal = 0,
+  onDismiss,
+  placement,
   browserAnnotations,
   currentUrl,
+  annotationTraySendOpen,
+  handleAnnotationTraySendOpenChange,
+  includePageDetails,
+  handleIncludePageDetailsChange,
   handleCopyBrowserAnnotations,
   browserAnnotationsCopied,
-  handleClearBrowserAnnotations,
+  createBrowserAnnotationsClearRequest,
   handleDeleteBrowserAnnotation,
   handleUpdateBrowserAnnotation
-}: {
-  browserAnnotations: BrowserPageAnnotation[]
-  currentUrl?: string
-  handleCopyBrowserAnnotations: () => void
-  browserAnnotationsCopied: boolean
-  handleClearBrowserAnnotations: () => void
-  handleDeleteBrowserAnnotation: (annotationId: string) => void
-  handleUpdateBrowserAnnotation: (
-    annotationId: string,
-    comment: string,
-    intent: BrowserAnnotationIntent
-  ) => void
-}): React.JSX.Element {
+}: BrowserPageAnnotationTrayProps): React.JSX.Element {
+  const t = useTranslate()
   const [editingAnnotationId, setEditingAnnotationId] = useState<string | null>(null)
   const [editComment, setEditComment] = useState('')
   const [editIntent, setEditIntent] = useState<BrowserAnnotationIntent>('change')
-  const [expanded, setExpanded] = useState(true)
+  const editImages = useBrowserAnnotationImages()
+  const { expanded, setExpanded, headerRef } = useAnnotationTrayReveal(revealSignal)
+  const clearConfirm = useClearNotesConfirm()
   const ToggleChevron = expanded ? ChevronDown : ChevronRight
 
   // Why: a delete or clear while a row is mid-edit must not leave edit state pointing at nothing.
-  useEffect(() => {
-    if (
-      editingAnnotationId &&
-      !browserAnnotations.some((annotation) => annotation.id === editingAnnotationId)
-    ) {
-      setEditingAnnotationId(null)
-    }
-  }, [browserAnnotations, editingAnnotationId])
+  if (
+    editingAnnotationId &&
+    !browserAnnotations.some((annotation) => annotation.id === editingAnnotationId)
+  ) {
+    setEditingAnnotationId(null)
+    editImages.resetImages()
+  }
 
   const handleStartEdit = (annotation: BrowserPageAnnotation): void => {
     setEditingAnnotationId(annotation.id)
     setEditComment(annotation.comment)
     setEditIntent(annotation.intent)
+    editImages.resetImages(annotation.imagePaths)
   }
 
   const handleCancelEdit = (): void => {
     setEditingAnnotationId(null)
+    editImages.resetImages()
   }
 
+  const canSaveEdit = Boolean(editComment.trim()) && !editImages.saving
   const handleSaveEdit = (): void => {
-    const trimmed = editComment.trim()
-    if (!trimmed || !editingAnnotationId) {
+    if (!canSaveEdit || !editingAnnotationId) {
       return
     }
-    handleUpdateBrowserAnnotation(editingAnnotationId, trimmed, editIntent)
-    setEditingAnnotationId(null)
+    handleUpdateBrowserAnnotation(
+      editingAnnotationId,
+      editComment.trim(),
+      editIntent,
+      editImages.imagePaths
+    )
+    handleCancelEdit()
   }
 
   return (
     <Collapsible asChild open={expanded} onOpenChange={setExpanded}>
-      <div className="absolute right-3 bottom-3 z-30 flex max-h-[45%] w-[min(20rem,calc(100%-1.5rem))] flex-col overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-[0_10px_24px_rgba(0,0,0,0.18)]">
+      <div
+        data-slot="browser-annotation-tray"
+        onKeyDown={(event) => {
+          // Opened from the palette's note count: Esc closes the list before it leaves the mode.
+          if (
+            event.key === 'Escape' &&
+            onDismiss &&
+            !event.nativeEvent.isComposing &&
+            event.keyCode !== 229
+          ) {
+            event.preventDefault()
+            event.stopPropagation()
+            onDismiss()
+          }
+        }}
+        className="absolute right-3 bottom-3 z-30 flex max-h-[45%] w-[min(20rem,calc(100%-1.5rem))] flex-col overflow-hidden rounded-lg border border-border bg-popover text-popover-foreground shadow-[0_10px_24px_rgba(0,0,0,0.18)]"
+        style={placement}
+      >
         <div className="flex items-center gap-2 px-3 py-2">
           <Tooltip>
             <TooltipTrigger asChild>
               <CollapsibleTrigger asChild>
                 <button
+                  ref={headerRef}
                   type="button"
-                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-sm text-left text-sm font-medium outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                  className="flex min-h-6 min-w-0 cursor-pointer items-center gap-1.5 rounded-sm text-left text-sm font-medium outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
                 >
+                  <span className="truncate">
+                    {t('auto.components.right.sidebar.SourceControl.cc474e0b8c', 'Notes')}
+                  </span>
                   <ToggleChevron className="size-4 shrink-0 text-muted-foreground" />
-                  {browserAnnotations.length === 1
-                    ? translate(
-                        'auto.components.browser.pane.BrowserPane.ea6af700da',
-                        '{{value0}} annotation',
-                        { value0: browserAnnotations.length }
-                      )
-                    : translate(
-                        'auto.components.browser.pane.BrowserPane.c13693fe27',
-                        '{{value0}} annotations',
-                        { value0: browserAnnotations.length }
-                      )}
                 </button>
               </CollapsibleTrigger>
             </TooltipTrigger>
             <TooltipContent side="bottom" sideOffset={6}>
               {expanded
-                ? translate(
-                    'auto.components.browser.pane.annotate.browser.page.annotation.tray.38d320108c',
-                    'Collapse annotations'
-                  )
-                : translate(
-                    'auto.components.browser.pane.annotate.browser.page.annotation.tray.9f209891a7',
-                    'Expand annotations'
-                  )}
+                ? t('browser.annotatePalette.collapseNotes', 'Collapse notes')
+                : t('browser.annotatePalette.expandNotes', 'Expand notes')}
             </TooltipContent>
           </Tooltip>
-          <Button
-            size="xs"
-            variant="outline"
-            className="gap-1.5"
-            onClick={handleCopyBrowserAnnotations}
-          >
-            {browserAnnotationsCopied ? (
-              <CircleCheck className="size-3" />
-            ) : (
-              <Copy className="size-3" />
+          <span className="ml-auto flex items-center gap-1">
+            {/* In the annotate mode the palette's Copy menu is the one menu. */}
+            {onDismiss ? null : (
+              <BrowserAnnotationSendMenu
+                annotationCount={browserAnnotations.length}
+                open={annotationTraySendOpen}
+                onOpenChange={handleAnnotationTraySendOpenChange}
+                includePageDetails={includePageDetails}
+                onIncludePageDetailsChange={handleIncludePageDetailsChange}
+                onCopy={handleCopyBrowserAnnotations}
+                createClearRequest={createBrowserAnnotationsClearRequest}
+              />
             )}
-            {browserAnnotationsCopied
-              ? translate('auto.components.browser.pane.BrowserPane.6f4ab3592b', 'Copied')
-              : translate('auto.components.browser.pane.BrowserPane.d51ef37351', 'Copy')}
-          </Button>
+          </span>
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 size="icon-xs"
                 variant="ghost"
                 className="text-muted-foreground hover:text-foreground"
-                onClick={handleClearBrowserAnnotations}
-                aria-label={translate(
-                  'auto.components.browser.pane.BrowserPane.734e4343ec',
-                  'Clear browser annotations'
-                )}
+                onClick={handleCopyBrowserAnnotations}
+                aria-label={browserAnnotationCopyTooltip(includePageDetails, t)}
               >
-                <Trash2 className="size-3" />
+                {browserAnnotationsCopied ? (
+                  <CircleCheck className="size-3.5" />
+                ) : (
+                  <Copy className="size-3.5" />
+                )}
               </Button>
             </TooltipTrigger>
             <TooltipContent side="bottom" sideOffset={6}>
-              {translate(
-                'auto.components.browser.pane.BrowserPane.11c5084aa2',
-                'Clear annotations'
-              )}
+              {browserAnnotationCopyTooltip(includePageDetails, t)}
             </TooltipContent>
           </Tooltip>
+          {/* The palette's Send menu has no Clear, so annotate mode keeps it here. */}
+          {onDismiss ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  className="text-muted-foreground hover:text-foreground"
+                  onClick={() => clearConfirm.requestClear(createBrowserAnnotationsClearRequest())}
+                  aria-label={t('browser.annotatePalette.clearNotes', 'Clear notes')}
+                >
+                  <Trash2 className="size-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" sideOffset={6}>
+                {t('browser.annotatePalette.clearNotes', 'Clear notes')}
+              </TooltipContent>
+            </Tooltip>
+          ) : null}
+          {clearConfirm.dialog}
         </div>
         {/* Why: stay mounted while collapsed so the list keeps its scroll position. */}
         <CollapsibleContent asChild forceMount>
@@ -170,8 +210,12 @@ export function BrowserPageAnnotationTray({
                       className="min-w-0 flex-1"
                       data-slot="annotation-edit"
                       onKeyDown={(event) => {
-                        // Why: bail-out selector in useGrabMode lets this reach any focused child, not just the textarea.
-                        if (event.key === 'Escape') {
+                        // Why: useGrabMode's bail-out lets this reach any focused child; an image preview's portal only closes itself.
+                        if (
+                          event.key === 'Escape' &&
+                          event.target instanceof Node &&
+                          event.currentTarget.contains(event.target)
+                        ) {
                           event.preventDefault()
                           event.stopPropagation()
                           handleCancelEdit()
@@ -181,10 +225,11 @@ export function BrowserPageAnnotationTray({
                       <ImeTextarea
                         value={editComment}
                         onChange={(event) => setEditComment(event.target.value)}
+                        onPaste={editImages.handlePaste}
                         maxLength={GRAB_BUDGET.annotationCommentMaxLength}
                         className="h-16 w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-xs outline-none ring-offset-background focus-visible:ring-2 focus-visible:ring-ring"
                         autoFocus
-                        aria-label={translate(
+                        aria-label={t(
                           'auto.components.browser.pane.BrowserPane.d2a7092e6e',
                           'Annotation comment'
                         )}
@@ -195,6 +240,10 @@ export function BrowserPageAnnotationTray({
                             handleSaveEdit()
                           }
                         }}
+                      />
+                      <BrowserAnnotationImageStrip
+                        images={editImages.images}
+                        onRemove={editImages.removeImage}
                       />
                       <ToggleGroup
                         type="single"
@@ -207,7 +256,7 @@ export function BrowserPageAnnotationTray({
                           }
                         }}
                         className="mt-1.5 h-7 w-full [&_[data-slot=toggle-group-item]]:h-7 [&_[data-slot=toggle-group-item]]:flex-1 [&_[data-slot=toggle-group-item]]:px-1.5"
-                        aria-label={translate(
+                        aria-label={t(
                           'auto.components.browser.pane.annotate.browser.page.annotation.tray.449d2c2629',
                           'Annotation intent'
                         )}
@@ -229,13 +278,13 @@ export function BrowserPageAnnotationTray({
                       </ToggleGroup>
                       <div className="mt-1.5 flex justify-end gap-1.5">
                         <Button size="xs" variant="ghost" onClick={handleCancelEdit}>
-                          {translate(
+                          {t(
                             'auto.components.browser.pane.annotate.browser.page.annotation.tray.024467ceac',
                             'Cancel'
                           )}
                         </Button>
-                        <Button size="xs" disabled={!editComment.trim()} onClick={handleSaveEdit}>
-                          {translate(
+                        <Button size="xs" disabled={!canSaveEdit} onClick={handleSaveEdit}>
+                          {t(
                             'auto.components.browser.pane.annotate.browser.page.annotation.tray.c16f932cb3',
                             'Save'
                           )}
@@ -245,16 +294,52 @@ export function BrowserPageAnnotationTray({
                   ) : (
                     <>
                       <div className="min-w-0 flex-1">
-                        <div className="truncate font-medium text-foreground">
-                          {annotation.payload.target.accessibility.accessibleName ||
-                            annotation.payload.target.textSnippet ||
-                            annotation.payload.target.tagName}
-                        </div>
+                        {(() => {
+                          const targets = getBrowserAnnotationPayloads(annotation)
+                          if (targets.length === 1) {
+                            return (
+                              <div className="truncate font-medium text-foreground">
+                                {annotation.payload.target.accessibility.accessibleName ||
+                                  annotation.payload.target.textSnippet ||
+                                  annotation.payload.target.tagName}
+                              </div>
+                            )
+                          }
+                          return (
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="font-medium text-foreground">
+                                {t('browser.annotateTray.elementCount', '{{count}} elements', {
+                                  count: targets.length
+                                })}
+                              </span>
+                              {targets.slice(0, 3).map((item, targetIndex) => (
+                                <span
+                                  key={`${annotation.id}-${targetIndex}`}
+                                  title={item.target.selector}
+                                  className="inline-flex max-w-28 items-center gap-1 truncate rounded bg-muted px-1 py-0.5 font-mono text-3xs text-muted-foreground"
+                                >
+                                  {item.target.tagName}
+                                </span>
+                              ))}
+                              {targets.length > 3 ? (
+                                <span className="text-3xs text-muted-foreground">
+                                  +{targets.length - 3}
+                                </span>
+                              ) : null}
+                            </div>
+                          )
+                        })()}
                         <div className="mt-0.5 line-clamp-2 text-muted-foreground">
                           {annotation.comment}
                         </div>
                         <div className="mt-1 flex items-center gap-1.5 text-[11px] text-muted-foreground">
                           <span>{annotation.intent}</span>
+                          {annotation.imagePaths?.length ? (
+                            <span className="flex items-center gap-0.5">
+                              <ImageIcon className="size-3" />
+                              {annotation.imagePaths.length}
+                            </span>
+                          ) : null}
                           {currentUrl !== undefined &&
                           !browserAnnotationMatchesPageUrl(
                             annotation.payload.page.sanitizedUrl,
@@ -272,7 +357,7 @@ export function BrowserPageAnnotationTray({
                           variant="ghost"
                           className="can-hover:opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100"
                           onClick={() => handleStartEdit(annotation)}
-                          aria-label={translate(
+                          aria-label={t(
                             'auto.components.browser.pane.annotate.browser.page.annotation.tray.09a7c1df70',
                             'Edit annotation {{value0}}',
                             { value0: index + 1 }
@@ -285,7 +370,7 @@ export function BrowserPageAnnotationTray({
                           variant="ghost"
                           className="can-hover:opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 group-focus-within:opacity-100"
                           onClick={() => handleDeleteBrowserAnnotation(annotation.id)}
-                          aria-label={translate(
+                          aria-label={t(
                             'auto.components.browser.pane.BrowserPane.f2d0c22d67',
                             'Delete annotation {{value0}}',
                             { value0: index + 1 }

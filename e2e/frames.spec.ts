@@ -46,7 +46,7 @@ test('grab: click selects an element inside a sandboxed iframe', async () => {
   const { x, y } = await center(target)
   await page.mouse.click(x, y)
 
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status').getByText('Copied', { exact: true })).toBeVisible()
   const text = await readClipboardText(page)
   // The page the user is on, not the frame's document URL.
   expect(text.split('\n')[0]).toBe(`Attached browser context from ${harness.baseUrl}sandboxed.html`)
@@ -59,7 +59,7 @@ test('grab: C copies the hovered element inside the frame', async () => {
   await invoke(harness, page, 'grab')
   await hoverIn(frame().locator('#inner-title'))
   await page.keyboard.press('c')
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status').getByText('Copied', { exact: true })).toBeVisible()
   expect(await readClipboardText(page)).toContain('Text content:\nFramed document')
 })
 
@@ -68,7 +68,7 @@ test('grab: S crops the screenshot to the framed element', async () => {
   const target = frame().locator('#inner-para')
   await hoverIn(target)
   await page.keyboard.press('s')
-  await expect(page.getByText('Screenshotted', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status').getByText('Screenshotted', { exact: true })).toBeVisible()
   const size = await readClipboardImageSize(page)
   const box = (await target.boundingBox())!
   expect(size).not.toBeNull()
@@ -83,7 +83,7 @@ test('grab: elements outside the frame still work after hovering into it', async
   await hoverIn(outer)
   const { x, y } = await center(outer)
   await page.mouse.click(x, y)
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status').getByText('Copied', { exact: true })).toBeVisible()
   expect(await readClipboardText(page)).toContain('Selector: h1#outer-title')
 })
 
@@ -96,7 +96,7 @@ test('grab: shortcut keys work when focus was inside the frame before arming', a
   await invoke(harness, page, 'grab')
   await hoverIn(frame().locator('#inner-para'))
   await page.keyboard.press('c')
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status').getByText('Copied', { exact: true })).toBeVisible()
   expect(await readClipboardText(page)).toContain('Text content:\nInside the sandboxed frame.')
 })
 
@@ -117,10 +117,27 @@ test('annotate: the pending card follows the element when the frame scrolls', as
     .toBeGreaterThan(50)
 
   await comment.fill('Tighten this card')
-  await page.getByRole('button', { name: /^Add/ }).click()
-  await expect(page.getByText('1 annotation')).toBeVisible()
-  await page.getByRole('button', { name: 'Copy', exact: true }).click()
-  const markdown = await readClipboardText(page)
-  expect(markdown).toContain('**Selector:** `p#inner-para`')
-  expect(markdown).toContain('**Feedback:** Tighten this card')
+  await page.getByRole('button', { name: /^Add(?! another)/ }).click()
+  const palette = page.locator('[data-browser-annotate-palette]')
+  await expect(palette.getByRole('button', { name: '1 note' })).toBeVisible()
+  await palette.getByRole('button', { name: 'Copy feedback' }).click()
+  await page.getByRole('menuitem', { name: 'Copy notes' }).click()
+  await expect.poll(() => readClipboardText(page)).toContain('Tighten this card')
+  expect(await readClipboardText(page)).toContain('p#inner-para')
+})
+
+test('annotate: after a pick inside the frame, host-page clicks reach the page again', async () => {
+  await invoke(harness, page, 'annotate')
+  const target = frame().locator('#inner-para')
+  await hoverIn(target)
+  const { x, y } = await center(target)
+  await page.mouse.click(x, y)
+  await expect(page.getByPlaceholder('Add a comment or question about this element...')).toBeVisible()
+
+  // The picker is frozen on the frame's element, so the click goes to the page, not to a new pick.
+  const button = page.locator('#outer-button')
+  const at = await center(button)
+  await page.mouse.move(at.x, at.y, { steps: 4 })
+  await page.mouse.click(at.x, at.y)
+  await expect(page.locator('#outer-status')).toHaveText('clicked')
 })

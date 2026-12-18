@@ -34,6 +34,12 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-floating-surface: var(--floating-surface);
+  --color-panel-surface: var(--panel-surface);
+  --color-floating-border: var(--floating-border, var(--floating-border-default));
+  --color-menu-border: var(--floating-border, var(--menu-border-default));
+  --color-panel-border: var(--panel-border-default);
+  --color-menu-separator: var(--menu-separator, var(--menu-separator-default));
   --shadow-floating: 0 10px 24px rgb(0 0 0 / 0.18);
   --radius-sm: calc(var(--radius) * 0.6);
   --radius-md: calc(var(--radius) * 0.8);
@@ -58,6 +64,12 @@
   --card-foreground: #0a0a0a;
   --popover: #fff;
   --popover-foreground: #0a0a0a;
+  --floating-surface: rgba(255, 255, 255, 0.82);
+  --panel-surface: #fff;
+  --floating-border-default: rgb(0 0 0 / 0.14);
+  --panel-border-default: rgb(0 0 0 / 0.22);
+  --menu-border-default: rgb(0 0 0 / 0.07);
+  --menu-separator-default: rgb(0 0 0 / 0.07);
   --primary: #171717;
   --primary-foreground: #fafafa;
   --secondary: #f5f5f5;
@@ -87,6 +99,12 @@
   --card-foreground: #fafafa;
   --popover: #171717;
   --popover-foreground: #fafafa;
+  --floating-surface: rgba(0, 0, 0, 0.72);
+  --panel-surface: rgb(31 31 35);
+  --floating-border-default: rgb(255 255 255 / 0.14);
+  --panel-border-default: rgb(255 255 255 / 0.22);
+  --menu-border-default: rgb(255 255 255 / 0.09);
+  --menu-separator-default: rgb(255 255 255 / 0.1);
   --primary: #e5e5e5;
   --primary-foreground: #171717;
   --secondary: #262626;
@@ -103,4 +121,36 @@
 
 .element-grab-root * {
   border-color: var(--border);
+}
+
+/* The root covers the viewport without taking the pointer. Orca portals the comment card, the
+   grab menu and other Radix poppers, the notes list and the grab toast into its own pane
+   container, which takes the pointer; here they take it back. */
+.element-grab-root
+  :is([data-radix-popper-content-wrapper], [data-slot='browser-annotation-tray'], [role='status']) {
+  pointer-events: auto;
+}
+
+/* Keep real focus on an overlay's auto-focused button while hiding its ring until keyboard navigation or focus change. */
+[data-suppress-initial-focus-ring]
+  :is([data-slot='button'], [data-slot='dialog-close'], [data-slot='sheet-close']):focus-visible {
+  --tw-ring-shadow: 0 0 #0000;
+}
+
+[data-suppress-initial-focus-ring]
+  :is(
+    [data-slot='button'],
+    [data-slot='dialog-close'],
+    [data-slot='sheet-close']
+  ):focus-visible:not(:hover, :active) {
+  outline-style: none;
+}
+
+[data-suppress-initial-focus-ring]
+  [data-slot='button'][data-variant='outline']:focus-visible:not(:hover, :active) {
+  border-color: var(--border);
+
+  .dark & {
+    border-color: var(--input);
+  }
 }

@@ -78,8 +78,27 @@ function makeAnnotation(overrides?: Partial<BrowserPageAnnotation>): BrowserPage
 }
 
 describe('formatBrowserAnnotationsAsMarkdown', () => {
-  it('keeps single-URL output byte-for-byte compatible', () => {
+  it('formats compact single-URL output by default', () => {
     expect(formatBrowserAnnotationsAsMarkdown([makeAnnotation()])).toBe(
+      [
+        '## Design Feedback: /pricing',
+        '',
+        '**URL:** https://example.com/pricing',
+        '',
+        '### 1. <App> <PricingCta> button "Start free trial"',
+        '**Intent:** change',
+        '**Selector:** `main.pricing > button.primary`',
+        '**Source:** src/components/PricingCta.tsx:42:8',
+        '**Text:** "Start free trial"',
+        '**Feedback:** Make this primary action more obvious.'
+      ].join('\n')
+    )
+  })
+
+  it('adds page details (tab id, viewport, layout, styles, DOM, HTML) when asked', () => {
+    expect(
+      formatBrowserAnnotationsAsMarkdown([makeAnnotation()], { includeDiagnostics: true })
+    ).toBe(
       [
         '## Design Feedback: /pricing',
         '',
@@ -90,12 +109,12 @@ describe('formatBrowserAnnotationsAsMarkdown', () => {
         '### 1. <App> <PricingCta> button "Start free trial"',
         '**Intent:** change',
         '**Selector:** `main.pricing > button.primary`',
-        '**Location:** `main > .pricing > button`',
         '**Source:** src/components/PricingCta.tsx:42:8',
+        '**Text:** "Start free trial"',
+        '**Location:** `main > .pricing > button`',
         '**React:** <App> <PricingCta>',
         '**Bounds:** x=400, y=300, 148x44',
         '**Classes:** `primary`',
-        '**Text:** "Start free trial"',
         '**Nearby text:**',
         '- Pro',
         '- $29/month',
@@ -138,7 +157,9 @@ describe('formatBrowserAnnotationsAsMarkdown', () => {
     third.payload.page.viewportWidth = 1440
     third.payload.target.sourceFile = 'src/PricingChanged.tsx:3:1'
 
-    const markdown = formatBrowserAnnotationsAsMarkdown([first, second, third])
+    const markdown = formatBrowserAnnotationsAsMarkdown([first, second, third], {
+      includeDiagnostics: true
+    })
     expect(markdown.match(/^### \d+\./gm)).toEqual(['### 1.', '### 3.', '### 2.'])
     const [pricing, account] = markdown.split('## Design Feedback: ').slice(1)
     expect(pricing).toContain('/pricing')
@@ -158,14 +179,16 @@ describe('formatBrowserAnnotationsAsMarkdown', () => {
     const first = makeAnnotation()
     const second = makeAnnotation({ browserPageId: 'page`id\n## injected' })
     second.payload.page.sanitizedUrl = 'invalid`url\n## injected'
-    const markdown = formatBrowserAnnotationsAsMarkdown([first, second])
+    const markdown = formatBrowserAnnotationsAsMarkdown([first, second], { includeDiagnostics: true })
     expect(markdown).toContain('**URL:** ``invalid`url ## injected``')
     expect(markdown).toContain('**Browser tab id:** ``page`id ## injected``')
     expect(markdown).not.toContain('\n## injected')
   })
 
   it('includes agent-useful selectors, source, react tree, styles, and feedback', () => {
-    const markdown = formatBrowserAnnotationsAsMarkdown([makeAnnotation()])
+    const markdown = formatBrowserAnnotationsAsMarkdown([makeAnnotation()], {
+      includeDiagnostics: true
+    })
 
     expect(markdown).toContain('## Design Feedback: /pricing')
     expect(markdown).toContain('**Browser tab id:** page-1')
@@ -198,7 +221,7 @@ describe('formatBrowserAnnotationsAsMarkdown', () => {
           }
         }
       })
-    ])
+    ], { includeDiagnostics: true })
 
     expect(markdown).toContain('**Selector:** ``button[data-label="Save `draft`"]``')
     expect(markdown).toContain('**Classes:** `` primary `generated` ``')
@@ -244,7 +267,7 @@ describe('formatBrowserAnnotationsAsMarkdown', () => {
           nearbyText: ['Plan\n# injected']
         }
       })
-    ])
+    ], { includeDiagnostics: true })
 
     expect(markdown).toContain('### 1. <App> <PricingCta> button "Start ## injected heading"')
     expect(markdown).toContain('- Plan # injected')

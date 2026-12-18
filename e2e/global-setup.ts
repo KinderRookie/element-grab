@@ -24,35 +24,37 @@ export default async function globalSetup(): Promise<void> {
 /**
  * Bundles Orca's own grab pipeline, straight from an Orca checkout, for the parity test:
  * the guest ARM script (as a string to eval in the page), the main-process payload clamp, and
- * the renderer's text formatter. The formatter's file also holds a React component with app-only
- * imports, so only the function is lifted out of it.
+ * the renderer's text formatter. GrabConfirmationSheet's formatGrabPayloadAsText is an alias of
+ * the shared formatSingleGrabPayloadAsText, so that module is bundled directly (the sheet itself
+ * holds a React component with app-only imports).
  */
 async function buildOrcaParityBundle(): Promise<void> {
   const target = path.join(dist, 'orca-parity.js')
   const sheet = path.join(
     orcaDir,
-    'src/renderer/src/components/browser-pane/annotate/GrabConfirmationSheet.tsx'
+    'src/renderer/src/components/browser-pane/annotate/grab/GrabConfirmationSheet.tsx'
   )
   if (!existsSync(sheet)) {
     writeFileSync(target, '')
     return
   }
-  const source = readFileSync(sheet, 'utf8')
-  const start = source.indexOf('export function formatGrabPayloadAsText')
-  const end = source.indexOf('\n}\n', start) + 3
+  if (
+    !readFileSync(sheet, 'utf8').includes(
+      'export const formatGrabPayloadAsText = formatSingleGrabPayloadAsText'
+    )
+  ) {
+    throw new Error(`${sheet} no longer aliases formatSingleGrabPayloadAsText: update the parity bundle`)
+  }
   const generated = path.join(root, 'e2e/fixture/dist/generated')
   mkdirSync(generated, { recursive: true })
-  writeFileSync(
-    path.join(generated, 'orca-format.ts'),
-    `// Lifted verbatim from ${path.relative(root, sheet)}\ntype BrowserGrabPayload = any\n${source.slice(start, end)}`
-  )
+  const orca = (file: string): string => JSON.stringify(path.join(orcaDir, file))
   writeFileSync(
     path.join(generated, 'entry.ts'),
     [
-      `import { buildGuestOverlayScript } from ${JSON.stringify(path.join(orcaDir, 'src/main/browser/grab-guest-script.ts'))}`,
-      `import { clampGrabPayload } from ${JSON.stringify(path.join(orcaDir, 'src/main/browser/browser-grab-payload.ts'))}`,
-      `import { formatGrabPayloadAsText } from './orca-format'`,
-      `;(window as any).__orcaParity = { armScript: buildGuestOverlayScript('arm'), clampGrabPayload, formatGrabPayloadAsText }`
+      `import { GRAB_GUEST_ARM_SCRIPT } from ${orca('src/main/browser/element-grab/grab-guest-script.ts')}`,
+      `import { clampGrabPayload } from ${orca('src/main/browser/element-grab/browser-grab-payload.ts')}`,
+      `import { formatSingleGrabPayloadAsText } from ${orca('src/shared/browser/annotations/browser-element-clipboard.ts')}`,
+      `;(window as any).__orcaParity = { armScript: GRAB_GUEST_ARM_SCRIPT, clampGrabPayload, formatGrabPayloadAsText: formatSingleGrabPayloadAsText }`
     ].join('\n')
   )
   await build({
@@ -60,6 +62,24 @@ async function buildOrcaParityBundle(): Promise<void> {
     bundle: true,
     outfile: target,
     format: 'iife',
-    logLevel: 'warning'
+    logLevel: 'warning',
+    plugins: [
+      {
+        // The clamp maps doc-preview URLs to files through main-process grants (node:crypto,
+        // node:path). The parity pages are never doc previews (no documentUrl is passed), where
+        // it answers null, so a stub with that answer keeps the bundle browser-only.
+        name: 'orca-doc-preview-stub',
+        setup(b) {
+          b.onResolve({ filter: /\/doc-preview-grant-registry$/ }, () => ({
+            path: 'doc-preview-grant-registry',
+            namespace: 'orca-stub'
+          }))
+          b.onLoad({ filter: /.*/, namespace: 'orca-stub' }, () => ({
+            contents: 'export function resolveDocPreviewUrlFilePath() { return null }',
+            loader: 'js'
+          }))
+        }
+      }
+    ]
   })
 }

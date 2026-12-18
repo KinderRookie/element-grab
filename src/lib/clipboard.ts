@@ -8,7 +8,7 @@ import { toast } from './toast'
 // instead of throwing, so callers can keep their fire-and-forget `void write…()` shape.
 export async function writeClipboardText(text: string): Promise<void> {
   try {
-    await writeText(text)
+    await writeClipboardTextOrThrow(text)
   } catch {
     toast.error("Couldn't copy to clipboard")
   }
@@ -22,7 +22,7 @@ export async function writeClipboardImage(dataUrl: string): Promise<void> {
   }
 }
 
-async function writeText(text: string): Promise<void> {
+export async function writeClipboardTextOrThrow(text: string): Promise<void> {
   if (window.isSecureContext && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(text)

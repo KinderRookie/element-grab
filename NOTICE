@@ -6,6 +6,11 @@ licensed under the MIT License:
 
   Copyright (c) 2026 Lovecast Inc.
 
-The full Orca license text is in LICENSE.orca. Ported files carry a header naming their
-Orca origin; files under src/ui/primitives, src/lib (except clipboard.ts, messages.ts and
-toast.tsx), src/markup and src/shared are copied from Orca with import paths adjusted.
+The code is ported from Orca commit 7922f6f (2026-12-17). The full Orca license text is in
+LICENSE.orca. Ported files carry a header naming their Orca origin ("Ported from", "From" or
+"After Orca"); files under src/ui/primitives, src/palette, src/annotate, src/grab, src/markup,
+src/shared and src/lib are ported or adapted from Orca with import paths adjusted. Files whose
+header says "Stand-in" or "Stands in for" (src/i18n, src/lib/toast.tsx, src/store/index.ts) and
+src/grab/browser-api.ts, src/grab/own-ui.ts, src/grab/frame-delegation.ts,
+src/grab/react-bridge.ts, src/lib/clipboard.ts and src/lib/messages.ts are written for the
+extension, not copied from Orca. src/entrypoints holds extension-only code.

@@ -1,35 +1,44 @@
-// Ported from Orca (MIT, (c) 2026 Lovecast Inc.): browser-pane/annotate/useGrabMode.ts.
-// IPC calls go to the in-process browserApi; key listening uses a capture-phase window listener.
+// Ported from Orca (MIT, (c) 2026 Lovecast Inc.): browser-pane/annotate/grab/useGrabMode.ts.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type {
   BrowserGrabPayload,
-  BrowserGrabRejectReason,
-  BrowserGrabScreenshot
+  BrowserGrabResult,
+  BrowserGrabScreenshot,
+  BrowserSetGrabModeResult
 } from '@/shared/browser-grab-types'
+import { installWindowVisibilityInterval } from '@/lib/window-visibility-interval'
 import { useMountedRef } from '@/hooks/useMountedRef'
-import { translate } from '@/i18n/i18n'
-import { getKeyboardEventTarget, isEditableKeyboardTarget } from './own-ui'
-import { browserApi } from './browser-api'
-
-// ---------------------------------------------------------------------------
-// Grab mode state machine
-// ---------------------------------------------------------------------------
+import { getGrabEnableError } from './grab-enable-error'
+import { useGrabEscapeKey } from './use-grab-escape-key'
+import { useGuestEscape } from '@/lib/use-guest-escape'
+import {
+  ipcBrowserGuestToolsTransport,
+  type BrowserGuestToolsTransport
+} from '@/annotate/browser-guest-tools-transport'
+import { interceptAnnotateEscape } from '@/annotate/annotate-escape-interceptor'
 
 export type GrabModeState = 'idle' | 'armed' | 'awaiting' | 'confirming' | 'error'
 
 export type GrabModeHook = {
   state: GrabModeState
   payload: BrowserGrabPayload | null
+  /** Latest additive pick (Shift/Cmd/Ctrl+click) delivered while keeping the overlay armed. */
+  additivePick: { payload: BrowserGrabPayload; seq: number } | null
   error: string | null
-  /** True when the user right-clicked to select, signalling the renderer
-   *  should show the full action menu instead of auto-copying. */
+  /** Right-click selection opens the full action menu instead of auto-copying. */
   contextMenu: boolean
   toggle: () => void
   cancel: () => void
   /** Called after Copy — re-arms grab for another pick. */
   rearm: () => void
+  /** Replaces the confirmed payload when DOM keyboard navigation steps parent/child/sibling. */
+  replacePayload: (next: BrowserGrabPayload) => void
   /** Called after Attach to AI — exits grab mode entirely. */
   exit: () => void
+  getOperationToken: () => number
+  isCurrentOperationToken: (token: number) => boolean
+  transport: BrowserGuestToolsTransport
+  browserPageId?: string
 }
 
 let opIdCounter = 0
@@ -37,78 +46,72 @@ function nextOpId(): string {
   return `grab-${++opIdCounter}-${Date.now()}`
 }
 
-function getGrabEnableError(reason: BrowserGrabRejectReason): string {
-  switch (reason) {
-    case 'not-ready':
-      return translate(
-        'auto.components.browser-pane.grab.errorNotReady',
-        "This page isn't ready for element selection yet."
-      )
-    case 'not-authorized':
-      return translate(
-        'auto.components.browser-pane.grab.errorNotAuthorized',
-        'Browser access was denied.'
-      )
-    case 'already-active':
-      return translate(
-        'auto.components.browser-pane.grab.errorAlreadyActive',
-        'Element selection is already active.'
-      )
-    case 'injection-failed':
-      return translate(
-        'auto.components.browser-pane.grab.errorInjectionFailed',
-        'Could not start element selection on this page.'
-      )
-  }
-}
-
-/**
- * Hook that drives the browser grab lifecycle for a single browser page.
- *
- * The state machine: idle → armed → awaiting → confirming → idle/armed
- *                                                        ↘ error → idle
- */
-export function useGrabMode(browserPageId: string): GrabModeHook {
+export function useGrabMode(
+  browserPageId: string,
+  transport: BrowserGuestToolsTransport = ipcBrowserGuestToolsTransport,
+  paletteKeys = true
+): GrabModeHook {
   const [state, setState] = useState<GrabModeState>('idle')
   const [payload, setPayload] = useState<BrowserGrabPayload | null>(null)
+  const [additivePick, setAdditivePick] = useState<{
+    payload: BrowserGrabPayload
+    seq: number
+  } | null>(null)
+  const additiveSeqRef = useRef(0)
   const [error, setError] = useState<string | null>(null)
   const [contextMenu, setContextMenu] = useState(false)
+  const activeRequestIdRef = useRef<string | null>(null)
   const activeOpIdRef = useRef<string | null>(null)
   const grabTabIdRef = useRef<string | null>(null)
   const armGenerationRef = useRef(0)
   const browserTabIdRef = useRef(browserPageId)
   const mountedRef = useMountedRef()
 
+  const getOperationToken = useCallback((): number => armGenerationRef.current, [])
+  const isCurrentOperationToken = useCallback(
+    (token: number): boolean =>
+      mountedRef.current &&
+      armGenerationRef.current === token &&
+      grabTabIdRef.current !== null &&
+      grabTabIdRef.current === browserTabIdRef.current,
+    [mountedRef]
+  )
+
   useLayoutEffect(() => {
     browserTabIdRef.current = browserPageId
-  }, [browserPageId])
+  }, [browserPageId, transport])
 
-  // Why: when the browser page changes while grab is active, cancel the
-  // current grab operation so stale overlays don't survive tab switches.
+  // Cancel on page departure so overlays cannot survive on another tab.
   useEffect(() => {
     return () => {
       const grabTabId = grabTabIdRef.current
       if (grabTabId) {
         armGenerationRef.current += 1
-        void browserApi.setGrabMode({ browserPageId: grabTabId, enabled: false })
-        void browserApi.cancelGrab({ browserPageId: grabTabId })
+        void transport
+          .cancelGrab({
+            browserPageId: grabTabId,
+            requestId: activeRequestIdRef.current ?? undefined
+          })
+          .catch(() => {})
+        activeRequestIdRef.current = null
         grabTabIdRef.current = null
         activeOpIdRef.current = null
       }
     }
-  }, [browserPageId])
+  }, [browserPageId, transport])
 
   const armAndAwait = useCallback(async () => {
     const tabId = browserPageId
     const armGeneration = (armGenerationRef.current += 1)
     grabTabIdRef.current = tabId
     setState('armed')
+    const requestId = nextOpId()
+    activeRequestIdRef.current = requestId
 
-    // Enable grab mode — injects the overlay
-    const setResult = await browserApi.setGrabMode({
-      browserPageId: tabId,
-      enabled: true
-    })
+    // A rejected invoke (lost reply) must end in the error state, not a stuck 'armed'.
+    const setResult = await transport
+      .setGrabMode({ browserPageId: tabId, enabled: true, requestId, paletteKeys })
+      .catch((): BrowserSetGrabModeResult => ({ ok: false, reason: 'injection-failed' }))
     if (
       !mountedRef.current ||
       armGenerationRef.current !== armGeneration ||
@@ -118,8 +121,7 @@ export function useGrabMode(browserPageId: string): GrabModeHook {
       const supersededBySameTab =
         armGenerationRef.current !== armGeneration && grabTabIdRef.current === tabId
       if (!supersededBySameTab) {
-        void browserApi.setGrabMode({ browserPageId: tabId, enabled: false })
-        void browserApi.cancelGrab({ browserPageId: tabId })
+        void transport.cancelGrab({ browserPageId: tabId, requestId }).catch(() => {})
         if (grabTabIdRef.current === tabId) {
           grabTabIdRef.current = null
         }
@@ -127,84 +129,152 @@ export function useGrabMode(browserPageId: string): GrabModeHook {
       return
     }
     if (!setResult.ok) {
+      void transport.cancelGrab({ browserPageId: tabId, requestId }).catch(() => {})
+      activeRequestIdRef.current = null
       grabTabIdRef.current = null
       setState('error')
       setError(getGrabEnableError(setResult.reason))
       return
     }
 
-    // Generate opId and await selection
-    const opId = nextOpId()
-    activeOpIdRef.current = opId
+    const awaitLoop = async (): Promise<void> => {
+      while (mountedRef.current && armGenerationRef.current === armGeneration) {
+        const opId = nextOpId()
+        activeOpIdRef.current = opId
+        setState('awaiting')
+        const result = await transport
+          .awaitGrabSelection({ browserPageId: tabId, opId, requestId })
+          .catch((): BrowserGrabResult => ({ opId, kind: 'error', reason: 'Selection failed' }))
 
-    setState('awaiting')
-    const result = await browserApi.awaitGrabSelection({
-      browserPageId: tabId,
-      opId
-    })
-
-    // Ignore stale results
-    if (!mountedRef.current || activeOpIdRef.current !== opId || grabTabIdRef.current !== tabId) {
-      return
-    }
-
-    activeOpIdRef.current = null
-
-    if (result.kind === 'selected' || result.kind === 'context-selected') {
-      // Capture screenshot for the selected element
-      let screenshot: BrowserGrabScreenshot | null = null
-      try {
-        const ssResult = await browserApi.captureSelectionScreenshot({
-          browserPageId: tabId,
-          rect: result.payload.target.rectViewport
-        })
-        if (ssResult.ok) {
-          screenshot = ssResult.screenshot as BrowserGrabScreenshot
+        if (
+          !mountedRef.current ||
+          activeOpIdRef.current !== opId ||
+          grabTabIdRef.current !== tabId
+        ) {
+          return
         }
-      } catch {
-        // Screenshot failure is non-fatal
-      }
-      if (
-        !mountedRef.current ||
-        armGenerationRef.current !== armGeneration ||
-        grabTabIdRef.current !== tabId
-      ) {
+        activeOpIdRef.current = null
+
+        if (result.kind === 'selected' && result.additive === true) {
+          setAdditivePick({ payload: result.payload, seq: ++additiveSeqRef.current })
+          continue
+        }
+
+        if (result.kind === 'selected' || result.kind === 'context-selected') {
+          let screenshot: BrowserGrabScreenshot | null = null
+          // The screenshot crops the picked element by its private pick ID; without one there is nothing to crop.
+          const selectionId = result.payload.page.selectionId
+          try {
+            const ssResult = selectionId
+              ? await transport.captureSelectionScreenshot({
+                  browserPageId: tabId,
+                  rect: result.payload.target.rectViewport,
+                  selectionId
+                })
+              : null
+            if (ssResult?.ok) {
+              screenshot = ssResult.screenshot as BrowserGrabScreenshot
+            }
+          } catch {
+            // Screenshot failure is non-fatal
+          }
+          if (
+            !mountedRef.current ||
+            armGenerationRef.current !== armGeneration ||
+            grabTabIdRef.current !== tabId
+          ) {
+            return
+          }
+
+          setContextMenu(result.kind === 'context-selected')
+          setPayload({ ...result.payload, screenshot })
+          setState('confirming')
+          return
+        }
+        if (result.kind === 'cancelled') {
+          grabTabIdRef.current = null
+          setState('idle')
+          setPayload(null)
+          return
+        }
+        grabTabIdRef.current = null
+        setState('error')
+        setError(result.reason)
         return
       }
-
-      setContextMenu(result.kind === 'context-selected')
-      setPayload({ ...result.payload, screenshot })
-      setState('confirming')
-    } else if (result.kind === 'cancelled') {
-      grabTabIdRef.current = null
-      setState('idle')
-      setPayload(null)
-    } else {
-      grabTabIdRef.current = null
-      setState('error')
-      setError(result.reason)
     }
-  }, [browserPageId, mountedRef])
+    await awaitLoop()
+  }, [browserPageId, mountedRef, paletteKeys, transport])
 
   const cancel = useCallback(() => {
-    const targetTabId = grabTabIdRef.current ?? browserPageId
+    const targetTabId = grabTabIdRef.current
     armGenerationRef.current += 1
-    void browserApi.setGrabMode({
-      browserPageId: targetTabId,
-      enabled: false
-    })
-    if (activeOpIdRef.current) {
-      void browserApi.cancelGrab({
-        browserPageId: targetTabId
-      })
-      activeOpIdRef.current = null
+    // Navigation cancels every page's capture; an idle page has nothing in main to tear down.
+    if (targetTabId !== null) {
+      void transport
+        .cancelGrab({
+          browserPageId: targetTabId,
+          requestId: activeRequestIdRef.current ?? undefined
+        })
+        .catch(() => {})
     }
+    activeRequestIdRef.current = null
+    activeOpIdRef.current = null
     grabTabIdRef.current = null
     setState('idle')
     setPayload(null)
+    setAdditivePick(null)
     setError(null)
     setContextMenu(false)
-  }, [browserPageId])
+  }, [transport])
+
+  useEffect(() => {
+    if (state !== 'confirming' || !payload) {
+      return
+    }
+    let live = true
+    let checking = false
+    // A rearm moves the live request refs before this effect cleans up; a reply for this pick must not cancel it.
+    const generation = armGenerationRef.current
+    const stop = installWindowVisibilityInterval({
+      intervalMs: 300,
+      slowWhileUnfocused: true,
+      run: () => {
+        if (checking) {
+          return
+        }
+        checking = true
+        void transport
+          .grabPickedElementPresent({
+            browserPageId,
+            selectionId: payload.page.selectionId ?? payload.page.capturedAt
+          })
+          .catch(() => null)
+          .then((present) => {
+            checking = false
+            if (live && present === false && armGenerationRef.current === generation) {
+              cancel()
+            }
+          })
+      }
+    })
+    return () => {
+      live = false
+      stop()
+    }
+  }, [browserPageId, cancel, payload, state, transport])
+
+  useEffect(
+    () =>
+      transport.onGrabPolicyRetired?.((args) => {
+        if (args.browserPageId === browserPageId && args.requestId === activeRequestIdRef.current) {
+          cancel()
+          setState('error')
+          setError(getGrabEnableError('injection-failed'))
+        }
+      }),
+    [browserPageId, cancel, transport]
+  )
 
   const toggle = useCallback(() => {
     if ((state === 'idle' || state === 'error') && grabTabIdRef.current === null) {
@@ -217,13 +287,9 @@ export function useGrabMode(browserPageId: string): GrabModeHook {
     }
   }, [state, armAndAwait, cancel])
 
-  // Why: Copy re-arms so the user can quickly pick another element without
-  // re-clicking the toolbar button. Attach to AI exits because the user's
-  // intent is to continue in the chat, not keep selecting.
+  // Copy rearms for another pick; attaching exits so the user can continue in chat.
   const rearm = useCallback(() => {
-    // Why: set state to 'armed' immediately so the dropdown menu closes
-    // before armAndAwait starts its async IPC calls. Without this, the state
-    // stays 'confirming' during the gap, causing the dropdown to flash.
+    // Close the confirming menu before async rearm IPC; otherwise it flashes during the gap.
     setState('armed')
     setPayload(null)
     setError(null)
@@ -231,48 +297,36 @@ export function useGrabMode(browserPageId: string): GrabModeHook {
     void armAndAwait()
   }, [armAndAwait])
 
-  const exit = useCallback(() => {
-    const targetTabId = grabTabIdRef.current ?? browserTabIdRef.current
-    armGenerationRef.current += 1
-    void browserApi.setGrabMode({
-      browserPageId: targetTabId,
-      enabled: false
-    })
-    // Why: clear the active opId so that any in-flight result from the
-    // previous operation is ignored by the stale-opId check in armAndAwait.
-    activeOpIdRef.current = null
-    grabTabIdRef.current = null
-    setState('idle')
-    setPayload(null)
-    setError(null)
-    setContextMenu(false)
+  const replacePayload = useCallback((next: BrowserGrabPayload) => {
+    setPayload(next)
   }, [])
 
-  // Keyboard shortcut: Esc cancels grab mode
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' && state !== 'idle') {
-        const target = getKeyboardEventTarget(e)
-        const element =
-          target && typeof target === 'object' && 'closest' in target
-            ? (target as { closest: (selector: string) => unknown })
-            : null
-        if (
-          isEditableKeyboardTarget(target) ||
-          element?.closest(
-            '[data-slot="select-trigger"], [data-slot="select-content"], [data-slot="annotation-edit"]'
-          )
-        ) {
-          return
-        }
-        e.preventDefault()
-        e.stopPropagation()
-        cancel()
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown, true)
-    return () => window.removeEventListener('keydown', handleKeyDown, true)
-  }, [state, cancel])
+  const exit = cancel
 
-  return { state, payload, error, contextMenu, toggle, cancel, rearm, exit }
+  useGrabEscapeKey(browserPageId, state !== 'idle', cancel)
+
+  // Includes the copy toast's wait before rearming, while the page still has focus.
+  const cancelUnlessIntercepted = useCallback(() => {
+    if (!interceptAnnotateEscape(browserPageId)) {
+      cancel()
+    }
+  }, [browserPageId, cancel])
+  useGuestEscape(browserPageId, state !== 'idle', cancelUnlessIntercepted)
+
+  return {
+    state,
+    payload,
+    additivePick,
+    error,
+    contextMenu,
+    toggle,
+    cancel,
+    rearm,
+    replacePayload,
+    exit,
+    getOperationToken,
+    isCurrentOperationToken,
+    transport,
+    browserPageId
+  }
 }

@@ -36,8 +36,6 @@ function anchorFor(
     getBoundingClientRect: () => ({ left: 0, top: 0, width: paneWidth, height: paneHeight })
   }
   return getBrowserOverlayAnchor(payload({ isFixed: true, rectViewport: rect }), pane, pane, {
-    scrollX: 0,
-    scrollY: 0,
     version: 0
   })
 }
@@ -85,19 +83,19 @@ describe('browser annotation composer placement', () => {
 describe('browser annotation geometry', () => {
   it('uses the viewport rect for fixed targets and scroll-adjusts flowing targets', () => {
     const fixed = payload({ isFixed: true })
-    expect(getLiveBrowserAnnotationRect(fixed, { scrollX: 99, scrollY: 99, version: 2 })).toEqual(
+    expect(getLiveBrowserAnnotationRect(fixed, { version: 2, guest: { scrollX: 99, scrollY: 99 } })).toEqual(
       fixed.target.rectViewport
     )
 
     const flowing = payload({ isFixed: false })
-    expect(getLiveBrowserAnnotationRect(flowing, { scrollX: 30, scrollY: 40, version: 1 })).toEqual(
+    expect(getLiveBrowserAnnotationRect(flowing, { version: 1, guest: { scrollX: 30, scrollY: 40 } })).toEqual(
       {
         ...flowing.target.rectViewport,
         x: 70,
         y: 160
       }
     )
-    expect(getLiveBrowserAnnotationRect(flowing, { scrollX: 30, scrollY: 40, version: 0 })).toEqual(
+    expect(getLiveBrowserAnnotationRect(flowing, { version: 0 })).toEqual(
       {
         ...flowing.target.rectViewport,
         x: 95,
@@ -123,7 +121,7 @@ describe('browser annotation card follows the live element', () => {
   it('uses the guest-measured box over the click-time one after a box inside the page scrolls', () => {
     // Window scroll did not move, so the click-time math alone would leave the card in place.
     const viewport = applyBrowserAnnotationViewportReport(
-      { scrollX: 0, scrollY: 0, version: 0 },
+      { version: 0 },
       { scrollX: 5, scrollY: 15, target: { x: 10, y: 300, width: 40, height: 20 } }
     )
     expect(getLiveBrowserAnnotationRect(clicked, viewport)).toEqual({
@@ -142,7 +140,7 @@ describe('browser annotation card follows the live element', () => {
 
   it('follows the element after a pane resize reflows it', () => {
     const viewport = applyBrowserAnnotationViewportReport(
-      { scrollX: 5, scrollY: 15, version: 1 },
+      { version: 1, guest: { scrollX: 5, scrollY: 15 } },
       { scrollX: 5, scrollY: 15, target: { x: 200, y: 20, width: 300, height: 20 } }
     )
     const pane = box(0, 0, 600, 900)
@@ -156,7 +154,7 @@ describe('browser annotation card follows the live element', () => {
   it('converts guest pixels to pane pixels when the page is zoomed', () => {
     // 120% page zoom: the guest lays out 1000 CSS pixels across a 1200-pixel-wide view.
     const viewport = applyBrowserAnnotationViewportReport(
-      { scrollX: 0, scrollY: 0, version: 0 },
+      { version: 0 },
       {
         scrollX: 0,
         scrollY: 0,
@@ -178,7 +176,7 @@ describe('browser annotation card follows the live element', () => {
       rectViewport: { x: 100, y: 40, width: 100, height: 20 }
     })
     const pane = box(0, 0, 900, 310)
-    const viewport = { scrollX: 0, scrollY: 0, version: 0 }
+    const viewport = { version: 0 }
     // 250 pixels below the target: too shallow for the assumed 240-pixel card plus margin.
     expect(getBrowserOverlayAnchor(fixed, pane, pane, viewport).side).toBe('right')
     expect(getBrowserOverlayAnchor(fixed, pane, pane, viewport, 200).side).toBe('bottom')
@@ -188,7 +186,7 @@ describe('browser annotation card follows the live element', () => {
     const target = { x: 1, y: 2, width: 3, height: 4 }
     const report = { scrollX: 1, scrollY: 2, viewportWidth: 800, target }
     const first = applyBrowserAnnotationViewportReport(
-      { scrollX: 0, scrollY: 0, version: 0 },
+      { version: 0 },
       report
     )
     expect(first.version).toBe(1)
@@ -200,6 +198,6 @@ describe('browser annotation card follows the live element', () => {
       scrollY: 2,
       viewportWidth: 800
     })
-    expect(released).toEqual({ scrollX: 1, scrollY: 2, viewportWidth: 800, version: 2 })
+    expect(released).toEqual({ version: 2, guest: { scrollX: 1, scrollY: 2, viewportWidth: 800 } })
   })
 })

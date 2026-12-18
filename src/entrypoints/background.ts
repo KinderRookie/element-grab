@@ -81,10 +81,8 @@ async function invoke(tab: chrome.tabs.Tab | undefined, command: ElementGrabComm
     }
     await chrome.action.setBadgeText({ tabId, text: '' })
     await chrome.action.setTitle({ tabId, title: 'Element Grab (Alt+Shift+E)' })
-    // A fresh injection already shows the toolbar; only an explicit tool command follows it.
-    if (alreadyInjected || command !== 'toggle') {
-      await chrome.tabs.sendMessage(tabId, { type: 'element-grab:command', command })
-    }
+    // A fresh copy shows nothing until told: the icon opens the palette on Grab.
+    await chrome.tabs.sendMessage(tabId, { type: 'element-grab:command', command })
   } catch {
     // chrome://, the Web Store, the PDF viewer and other protected pages refuse injection.
     await chrome.action.setBadgeBackgroundColor({ tabId, color: '#dc2626' }).catch(() => {})

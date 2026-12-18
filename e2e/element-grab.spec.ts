@@ -29,16 +29,29 @@ test.afterEach(async () => {
   await page.close()
 })
 
-const toolbar = (): ReturnType<Page['locator']> => page.locator('[data-element-grab-toolbar]')
+type Locator = ReturnType<Page['locator']>
+const palette = (): Locator => page.locator('[data-browser-annotate-palette]')
+const tool = (name: 'Grab' | 'Annotate' | 'Draw'): Locator =>
+  palette().getByRole('button', { name, exact: true })
+/** The grab toast's message (the palette's Copy button also reads "Copied" once it has copied). */
+const grabToast = (text: string): Locator => page.getByRole('status').getByText(text, { exact: true })
 
-test('toolbar toggles from the action', async () => {
+test('the action opens the palette on Grab and closes it', async () => {
   await invoke(harness, page, 'toggle')
-  await expect(toolbar()).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Grab page element' })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Annotate page element' })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Draw on screenshot' })).toBeVisible()
+  await expect(palette()).toBeVisible()
+  await expect(tool('Grab')).toHaveAttribute('aria-pressed', 'true')
+  await expect(tool('Annotate')).toHaveAttribute('aria-pressed', 'false')
+  await expect(tool('Draw')).toBeVisible()
   await invoke(harness, page, 'toggle')
-  await expect(toolbar()).toHaveCount(0)
+  await expect(palette()).toHaveCount(0)
+})
+
+test('palette: A, G and D switch tools', async () => {
+  await invoke(harness, page, 'toggle')
+  await page.keyboard.press('a')
+  await expect(tool('Annotate')).toHaveAttribute('aria-pressed', 'true')
+  await page.keyboard.press('g')
+  await expect(tool('Grab')).toHaveAttribute('aria-pressed', 'true')
 })
 
 test('grab: left click copies Orca-format context including React metadata', async () => {
@@ -47,7 +60,7 @@ test('grab: left click copies Orca-format context including React metadata', asy
   const box = (await page.locator('button.btn').boundingBox())!
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
 
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(grabToast('Copied')).toBeVisible()
   const text = await readClipboardText(page)
   expect(text).toContain(`Attached browser context from ${harness.baseUrl}`)
   expect(text).toContain('Selected element:\nbutton')
@@ -66,7 +79,7 @@ test('grab: page URL drops query and hash before leaving the page', async () => 
   await invoke(harness, page, 'grab')
   await hover(page, 'a[href^="/docs"]')
   await page.keyboard.press('c')
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(grabToast('Copied')).toBeVisible()
   const text = await readClipboardText(page)
   expect(text.split('\n')[0]).toBe(`Attached browser context from ${harness.baseUrl}`)
   expect(text).toContain('Selected element:\na')
@@ -77,18 +90,16 @@ test('grab: C copies the hovered element without clicking and stays armed', asyn
   await invoke(harness, page, 'grab')
   await hover(page, '#para')
   await page.keyboard.press('c')
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(grabToast('Copied')).toBeVisible()
   expect(await readClipboardText(page)).toContain('Text content:\nSome paragraph text here.')
-  await expect(page.getByRole('button', { name: 'Grab page element' })).toHaveClass(
-    /bg-foreground\/80/
-  )
+  await expect(tool('Grab')).toHaveAttribute('aria-pressed', 'true')
 })
 
 test('grab: S copies a cropped element screenshot', async () => {
   await invoke(harness, page, 'grab')
   await hover(page, 'button.btn')
   await page.keyboard.press('s')
-  await expect(page.getByText('Screenshotted', { exact: true })).toBeVisible()
+  await expect(grabToast('Screenshotted')).toBeVisible()
   const size = await readClipboardImageSize(page)
   const box = (await page.locator('button.btn').boundingBox())!
   expect(size).not.toBeNull()
@@ -104,20 +115,20 @@ test('grab: right click opens the action menu', async () => {
   await expect(page.getByRole('menuitem', { name: /Copy Contents/ })).toBeVisible()
   await expect(page.getByRole('menuitem', { name: /Copy Screenshot/ })).toBeVisible()
   await page.getByRole('menuitem', { name: /Copy Contents/ }).click()
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(grabToast('Copied')).toBeVisible()
   expect(await readClipboardText(page)).toContain('Some paragraph text here.')
 })
 
-test('grab: Escape exits the picker', async () => {
+test('grab: Escape leaves the mode', async () => {
   await invoke(harness, page, 'grab')
-  const grabButton = page.getByRole('button', { name: 'Grab page element' })
-  await expect(grabButton).toHaveClass(/bg-foreground\/80/)
+  await expect(tool('Grab')).toHaveAttribute('aria-pressed', 'true')
   await page.keyboard.press('Escape')
-  await expect(grabButton).not.toHaveClass(/bg-foreground\/80/)
+  await expect(palette()).toHaveCount(0)
 })
 
 test('annotate: add, survive reload, copy markdown', async () => {
   await invoke(harness, page, 'annotate')
+  await expect(tool('Annotate')).toHaveAttribute('aria-pressed', 'true')
   await hover(page, 'button.btn')
   const box = (await page.locator('button.btn').boundingBox())!
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
@@ -125,28 +136,48 @@ test('annotate: add, survive reload, copy markdown', async () => {
   const comment = page.getByPlaceholder('Add a comment or question about this element...')
   await expect(comment).toBeVisible()
   await comment.fill('Make this button green')
-  await page.getByRole('button', { name: /^Add/ }).click()
-  await expect(page.getByText('1 annotation')).toBeVisible()
+  // Its name carries the submit shortcut (Add ⌘↵ / Add Ctrl+↵).
+  await page.getByRole('button', { name: /^Add(?! another)/ }).click()
+  const notesChip = palette().getByRole('button', { name: '1 note' })
+  await expect(notesChip).toBeVisible()
 
   await page.reload()
   await page.getByRole('button', { name: 'Save changes' }).waitFor()
-  await expect(toolbar()).toHaveCount(0)
-  await invoke(harness, page, 'toggle')
-  await expect(page.getByText('1 annotation')).toBeVisible()
+  await expect(palette()).toHaveCount(0)
+  await invoke(harness, page, 'annotate')
+  await expect(notesChip).toBeVisible()
 
-  await page.getByRole('button', { name: 'Copy', exact: true }).click()
+  await palette().getByRole('button', { name: 'Copy feedback' }).click()
+  await page.getByRole('menuitem', { name: 'Copy notes' }).click()
+  await expect.poll(() => readClipboardText(page)).toContain('Make this button green')
   const markdown = await readClipboardText(page)
-  expect(markdown).toContain('## Design Feedback: /')
-  expect(markdown).toContain('### 1. <App> <Toolbar> <SaveButton> button "Save changes"')
-  expect(markdown).toContain('**Intent:** change')
-  expect(markdown).toContain('**Selector:** `button.btn.primary`')
-  expect(markdown).toContain('**Feedback:** Make this button green')
+  expect(markdown).toContain('<App> <Toolbar> <SaveButton> button "Save changes"')
+  expect(markdown).toContain('button.btn.primary')
 
-  await page.getByRole('button', { name: 'Clear browser annotations' }).click()
-  await expect(page.getByText('1 annotation')).toHaveCount(0)
+  // The notes list keeps Clear while the palette is on.
+  await notesChip.click()
+  await page.getByRole('button', { name: 'Clear notes' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Clear Notes' }).click()
+  await expect(notesChip).toHaveCount(0)
 })
 
 test('markup: draw a rectangle and copy the composed screenshot', async () => {
+  await invoke(harness, page, 'markup')
+  await expect(tool('Draw')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: 'Rectangle' })).toBeVisible()
+  await page.getByRole('button', { name: 'Rectangle' }).click()
+  await page.mouse.move(200, 200)
+  await page.mouse.down()
+  await page.mouse.move(400, 320, { steps: 5 })
+  await page.mouse.up()
+  await page.getByRole('button', { name: 'Copy markup' }).click()
+  await expect(page.getByText(/Markup copied/)).toBeVisible()
+  const size = await readClipboardImageSize(page)
+  expect(size).not.toBeNull()
+  expect(size!.width).toBeGreaterThan(0)
+})
+
+test('markup: Undo after hiding the palette mid-draw brings the drawing back on screen', async () => {
   await invoke(harness, page, 'markup')
   await expect(page.getByRole('button', { name: 'Rectangle' })).toBeVisible()
   await page.getByRole('button', { name: 'Rectangle' }).click()
@@ -154,11 +185,32 @@ test('markup: draw a rectangle and copy the composed screenshot', async () => {
   await page.mouse.down()
   await page.mouse.move(400, 320, { steps: 5 })
   await page.mouse.up()
-  await page.getByRole('button', { name: /Copy|Done/ }).last().click()
+
+  // Hiding the palette discards the drawing and offers it back.
+  await invoke(harness, page, 'toggle')
+  await expect(palette()).toHaveCount(0)
+  await page.getByRole('button', { name: 'Undo', exact: true }).click()
+
+  // The drawing is back with its palette, not a bare layer over the page.
+  await expect(palette()).toBeVisible()
+  await expect(tool('Draw')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: 'Copy markup' })).toBeVisible()
+  await page.getByRole('button', { name: 'Copy markup' }).click()
   await expect(page.getByText(/Markup copied/)).toBeVisible()
-  const size = await readClipboardImageSize(page)
-  expect(size).not.toBeNull()
-  expect(size!.width).toBeGreaterThan(0)
+})
+
+test('markup: a page element that reuses the picker host id does not block Draw', async () => {
+  await invoke(harness, page, 'grab')
+  await expect(palette()).toBeVisible()
+  // The page's own node, not ours: the clean-page check must not trust a document id query.
+  await page.evaluate(() => {
+    const decoy = document.createElement('div')
+    decoy.id = '__element-grab-host'
+    document.body.appendChild(decoy)
+  })
+  await invoke(harness, page, 'markup')
+  await expect(tool('Draw')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: 'Rectangle' })).toBeVisible()
 })
 
 test('grab: picker wins over page widgets that also max out z-index', async () => {
@@ -166,7 +218,7 @@ test('grab: picker wins over page widgets that also max out z-index', async () =
   await hover(page, '#widget')
   const box = (await page.locator('#widget').boundingBox())!
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(grabToast('Copied')).toBeVisible()
   const text = await readClipboardText(page)
   expect(text).toContain('Selector: div#widget')
   expect(text).toContain('Text content:\nChat widget')
@@ -185,16 +237,16 @@ test('stale DOM from a previous extension instance is replaced on invoke', async
   })
   await invoke(harness, page, 'grab')
   await expect(page.locator('element-grab-ui')).toHaveCount(1)
-  await expect(toolbar()).toBeVisible()
+  await expect(palette()).toBeVisible()
   await hover(page, '#para')
   await page.keyboard.press('c')
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(grabToast('Copied')).toBeVisible()
   expect(await readClipboardText(page)).toContain('Some paragraph text here.')
 })
 
 test('the dispose event tears a copy down and a re-invoke starts fresh', async () => {
   await invoke(harness, page, 'grab')
-  await expect(toolbar()).toBeVisible()
+  await expect(palette()).toBeVisible()
   await page.evaluate(() => document.dispatchEvent(new CustomEvent('element-grab:dispose')))
   await expect(page.locator('element-grab-ui')).toHaveCount(0)
   expect(await page.evaluate(() => !!document.getElementById('__element-grab-host'))).toBe(false)
@@ -203,5 +255,5 @@ test('the dispose event tears a copy down and a re-invoke starts fresh', async (
   await expect(page.locator('element-grab-ui')).toHaveCount(1)
   await hover(page, 'button.btn')
   await page.keyboard.press('c')
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(grabToast('Copied')).toBeVisible()
 })

@@ -1,7 +1,7 @@
 // Injected into subframes (chrome.scripting, allFrames) when the picker first meets an iframe.
 // It draws nothing: the top frame keeps the only overlay, and this agent answers its parent's
 // hit-tests and extractions for its own document. See grab/frame-delegation.ts.
-import { installPicker, type PickerApi } from '@/grab/picker-core'
+import { installPicker, type PickerExtractor } from '@/grab/picker-core'
 import { getReactMetadataViaMainWorld } from '@/grab/react-bridge'
 import { FrameDelegator, isFrameElement, type FrameHoverResult } from '@/grab/frame-delegation'
 import {
@@ -40,16 +40,10 @@ export default defineUnlistedScript(() => {
   }
   existing?.dispose()
 
-  // Only for extractPayload and describeElement: its host stays hidden and never takes input.
-  let picker: PickerApi | null = null
-  const getPicker = (): PickerApi => {
-    if (!picker) {
-      picker = installPicker({
-        getReactMetadata: getReactMetadataViaMainWorld,
-        isOwnElement: (el) => el === picker?.host
-      })
-      picker.host.style.display = 'none'
-    }
+  // Only the extractor and describer: no overlay, no listeners, nothing in this frame's input.
+  let picker: PickerExtractor | null = null
+  const getPicker = (): PickerExtractor => {
+    picker ??= installPicker({ getReactMetadata: getReactMetadataViaMainWorld }, { input: false })
     return picker
   }
 
@@ -57,11 +51,11 @@ export default defineUnlistedScript(() => {
   const child = new FrameDelegator()
   let stopTracking: (() => void) | null = null
 
-  const describe = (el: Element): FrameHit => getPicker().describeElement(el)
+  const describe = (el: Element): FrameHit | null => getPicker().describeElement(el)
 
   async function hover(x: number, y: number): Promise<FrameHit | null> {
     const el = document.elementFromPoint(x, y)
-    if (!el || el === document.documentElement || el === document.body || el === picker?.host) {
+    if (!el || el === document.documentElement || el === document.body) {
       child.leave()
       current = null
       return null
@@ -117,7 +111,6 @@ export default defineUnlistedScript(() => {
     child.reset()
     track(false)
     current = null
-    picker?.cleanup()
     picker = null
   }
 

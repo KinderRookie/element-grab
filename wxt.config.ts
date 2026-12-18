@@ -21,7 +21,7 @@ export default defineConfig({
     commands: {
       _execute_action: {
         suggested_key: { default: 'Alt+Shift+E' },
-        description: 'Show or hide the Element Grab toolbar'
+        description: 'Show or hide the Element Grab palette'
       },
       grab: {
         suggested_key: { default: 'Alt+Shift+G' },

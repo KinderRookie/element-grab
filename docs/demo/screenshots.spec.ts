@@ -1,7 +1,7 @@
 // Captures the README screenshots: the real extension (E2E build) driven on the demo page, each
 // shot framed as a browser window. Run with `pnpm screenshots`; the copied text lands in
 // test-results/readme-output/ for pasting into the README.
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { hover, invoke, readClipboardText, startHarness, type Harness } from '../../e2e/harness'
@@ -22,11 +22,6 @@ test.beforeAll(async () => {
     port: PORT,
     deviceScaleFactor: 2
   })
-  // Park the toolbar below the site header instead of over its Log in button.
-  await harness.worker.evaluate(
-    (key) => chrome.storage.local.set({ [key]: { right: 40, top: 92 } }),
-    `toolbar-position:http://localhost:${PORT}`
-  )
 })
 
 test.afterAll(async () => {
@@ -42,6 +37,8 @@ test.beforeEach(async () => {
 test.afterEach(async () => {
   await page.close()
 })
+
+const palette = (): Locator => page.locator('[data-browser-annotate-palette]')
 
 async function center(selector: string): Promise<{ x: number; y: number }> {
   const box = (await page.locator(selector).boundingBox())!
@@ -92,7 +89,11 @@ test('grab', async () => {
   await page.mouse.move(point.x, point.y, { steps: 4 })
   await page.waitForTimeout(100)
   await page.mouse.click(point.x, point.y)
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status').getByText('Copied', { exact: true })).toBeVisible()
+  await expect(palette().getByRole('button', { name: 'Grab', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true'
+  )
   await page.waitForTimeout(250)
   await saveFramed('grab', point)
   writeFileSync(path.join(outputDir, 'grab.txt'), await readClipboardText(page))
@@ -107,7 +108,7 @@ async function annotate(
   await hover(page, selector)
   const point = await center(selector)
   await page.mouse.click(point.x, point.y)
-  // Annotate mode may end after each Add; re-arm it only when the card did not open.
+  // Re-arm Annotate only when the card did not open.
   if (!(await field.waitFor({ timeout: 1500 }).then(() => true, () => false))) {
     await invoke(harness, page, 'annotate')
     await hover(page, selector)
@@ -119,7 +120,7 @@ async function annotate(
     await page.getByRole('radio', { name: 'Question' }).click()
   }
   if (add) {
-    await page.getByRole('button', { name: /^Add/ }).click()
+    await page.getByRole('button', { name: /^Add(?! another)/ }).click()
     await expect(field).toHaveCount(0)
   }
 }
@@ -132,17 +133,25 @@ test('annotate', async () => {
     question: true
   })
   await annotate('.hero-copy', 'Can we shorten this to one line?', { add: false })
+  await expect(palette().getByRole('button', { name: '2 notes' })).toBeVisible()
   await expect(page.getByText('Annotation added')).toHaveCount(0, { timeout: 10_000 })
   await page.waitForTimeout(250)
   await saveFramed('annotate')
 
-  await page.getByRole('button', { name: /^Add/ }).click()
-  await page.getByRole('button', { name: 'Copy', exact: true }).click()
+  await page.getByRole('button', { name: /^Add(?! another)/ }).click()
+  await expect(palette().getByRole('button', { name: '3 notes' })).toBeVisible()
+  await palette().getByRole('button', { name: 'Copy feedback' }).click()
+  await page.getByRole('menuitem', { name: 'Copy notes' }).click()
+  await expect.poll(() => readClipboardText(page)).toContain('Design Feedback')
   writeFileSync(path.join(outputDir, 'annotate.md'), await readClipboardText(page))
 })
 
-test('markup', async () => {
+test('draw', async () => {
   await invoke(harness, page, 'markup')
+  await expect(palette().getByRole('button', { name: 'Draw', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true'
+  )
   await expect(page.getByRole('button', { name: 'Rectangle' })).toBeVisible()
   const drag = async (from: [number, number], to: [number, number]): Promise<void> => {
     await page.mouse.move(...from)

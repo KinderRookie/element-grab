@@ -1,20 +1,11 @@
-// Composites the frozen base screenshot + markup shapes into a single PNG under
-// the delivery byte and pixel budgets (PNG only — see MarkupComposeResult).
-//
-// WYSIWYG: the output canvas matches the on-screen content box (its CSS width ×
-// height) times an output scale for crispness. The base image is stretched to
-// fill that box exactly as the user saw it (so a distorted objectFit:fill remote
-// frame composites correctly), and shapes — authored in CSS coordinates — are
-// scaled by the same single factor. One uniform scale keeps strokes aligned.
+// Stretch the base to the displayed CSS box, including distorted remote frames, then scale it and the shapes uniformly for aligned PNG output.
 
 import { scaleShape, type MarkupShape } from './markup-drawing-model'
 import { drawShapes } from './markup-shape-render'
 
 export type MarkupComposeResult = {
   dataUrl: string
-  // Why: PNG only — the clipboard:writeImage handler accepts a PNG data URL and
-  // silently drops anything else, so a JPEG fallback would "succeed" with an
-  // empty clipboard.
+  // The clipboard handler silently rejects non-PNG data URLs; a JPEG fallback would leave it empty.
   mimeType: 'image/png'
   width: number
   height: number
@@ -31,15 +22,11 @@ export type MarkupComposeInput = {
   shapes: readonly MarkupShape[]
   /** Hard byte ceiling for the encoded data URL payload. */
   maxBytes: number
-  /** Hard pixel (width×height) ceiling — the clipboard handler silently drops
-   *  images over its own dimension limit, so the composite must fit it too. */
+  /** Hard pixel ceiling; the clipboard handler silently rejects images exceeding its dimension limit. */
   maxPixels: number
 }
 
-// ─── Pure helpers (unit-tested) ─────────────────────────────────────────────
-
-// Keep the output scale sane so a huge DPR or bogus value can't allocate an
-// absurd canvas.
+// Clamp extreme or invalid DPR before allocating a canvas.
 export function clampMarkupScale(scale: number): number {
   if (!Number.isFinite(scale) || scale <= 0) {
     return 1
@@ -47,9 +34,7 @@ export function clampMarkupScale(scale: number): number {
   return Math.min(Math.max(scale, 1), 4)
 }
 
-// The single uniform scale actually applied to the base image and every shape:
-// the clamped output scale, reduced further if needed so the composite's pixel
-// area stays within `maxPixels`. Reducing one uniform factor keeps strokes aligned.
+// Reduce one uniform scale to meet the pixel budget without misaligning strokes.
 export function effectiveMarkupScale(
   displayCssWidth: number,
   displayCssHeight: number,
@@ -71,15 +56,13 @@ export function markupCanvasSize(
   maxPixels: number = Number.POSITIVE_INFINITY
 ): { width: number; height: number } {
   const scale = effectiveMarkupScale(displayCssWidth, displayCssHeight, outputScale, maxPixels)
-  // Why: floor (not round) so a rounded-up dimension can't nudge the area back
-  // over maxPixels at the budget boundary.
+  // Floor dimensions so rounding cannot push area back above maxPixels.
   return {
     width: Math.max(1, Math.floor(displayCssWidth * scale)),
     height: Math.max(1, Math.floor(displayCssHeight * scale))
   }
 }
 
-// Bytes represented by a `data:...;base64,<payload>` URL's payload.
 export function dataUrlByteLength(dataUrl: string): number {
   const commaIndex = dataUrl.indexOf(',')
   if (commaIndex === -1) {
@@ -90,17 +73,19 @@ export function dataUrlByteLength(dataUrl: string): number {
   return Math.max(0, Math.floor((payload.length * 3) / 4) - padding)
 }
 
-// Progressive raster sizes (full, then shrink) tried to fit the byte budget.
-// PNG at every step — never JPEG (see MarkupComposeResult).
+// Try progressively smaller PNGs; never fall back to JPEG because clipboard delivery requires PNG.
 export const MARKUP_DOWNSCALE_STEPS = [1, 0.85, 0.7, 0.55, 0.4, 0.3] as const
-
-// ─── Canvas raster (thin) ───────────────────────────────────────────────────
 
 function createCanvas(width: number, height: number): HTMLCanvasElement {
   const canvas = document.createElement('canvas')
   canvas.width = Math.max(1, Math.round(width))
   canvas.height = Math.max(1, Math.round(height))
   return canvas
+}
+
+function releaseCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 0
+  canvas.height = 0
 }
 
 function renderComposite(input: MarkupComposeInput): HTMLCanvasElement {
@@ -117,15 +102,20 @@ function renderComposite(input: MarkupComposeInput): HTMLCanvasElement {
     input.maxPixels
   )
   const canvas = createCanvas(size.width, size.height)
-  const ctx = canvas.getContext('2d')
-  if (!ctx) {
-    throw new Error('markup compose: 2d context unavailable')
+  try {
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+      throw new Error('markup compose: 2d context unavailable')
+    }
+    ctx.drawImage(input.image, 0, 0, size.width, size.height)
+    for (const shape of input.shapes) {
+      drawShapes(ctx, [scaleShape(shape, scale)])
+    }
+    return canvas
+  } catch (error) {
+    releaseCanvas(canvas)
+    throw error
   }
-  ctx.drawImage(input.image, 0, 0, size.width, size.height)
-  for (const shape of input.shapes) {
-    drawShapes(ctx, [scaleShape(shape, scale)])
-  }
-  return canvas
 }
 
 function downscaleCanvas(source: HTMLCanvasElement, factor: number): HTMLCanvasElement {
@@ -135,15 +125,14 @@ function downscaleCanvas(source: HTMLCanvasElement, factor: number): HTMLCanvasE
   const next = createCanvas(source.width * factor, source.height * factor)
   const ctx = next.getContext('2d')
   if (!ctx) {
+    releaseCanvas(next)
     return source
   }
   ctx.drawImage(source, 0, 0, next.width, next.height)
   return next
 }
 
-// Encodes a canvas to a PNG data URL. Prefers toBlob because Chromium encodes it
-// off the main thread — a multi-megapixel toData('image/png') is synchronous and
-// freezes the renderer. Falls back to the sync encode if toBlob yields no blob.
+// Prefer off-thread toBlob encoding to avoid freezing on large PNGs; use synchronous encoding only when it yields no blob.
 function canvasToPngDataUrl(canvas: HTMLCanvasElement): Promise<string> {
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
@@ -163,39 +152,45 @@ function canvasToPngDataUrl(canvas: HTMLCanvasElement): Promise<string> {
   })
 }
 
-// Encodes a PNG within budget: full size, then progressively smaller. Always
-// returns a PNG (best effort at the smallest step) so the clipboard handler
-// accepts it and delivery never silently drops. Async so the per-step PNG encode
-// runs off the main thread instead of blocking the renderer.
+// Try smaller PNGs asynchronously, returning the smallest as best effort if none meets the byte budget.
 export async function composeMarkupDataUrl(
   input: MarkupComposeInput
 ): Promise<MarkupComposeResult> {
   const composite = renderComposite(input)
-
-  let smallest: MarkupComposeResult | null = null
-  for (const step of MARKUP_DOWNSCALE_STEPS) {
-    const canvas = downscaleCanvas(composite, step)
-    const dataUrl = await canvasToPngDataUrl(canvas)
-    const byteLength = dataUrlByteLength(dataUrl)
-    const result: MarkupComposeResult = {
-      dataUrl,
-      mimeType: 'image/png',
-      width: canvas.width,
-      height: canvas.height,
-      byteLength
+  try {
+    let smallest: MarkupComposeResult | null = null
+    for (const step of MARKUP_DOWNSCALE_STEPS) {
+      const canvas = downscaleCanvas(composite, step)
+      const width = canvas.width
+      const height = canvas.height
+      let dataUrl: string
+      try {
+        dataUrl = await canvasToPngDataUrl(canvas)
+      } finally {
+        if (canvas !== composite) {
+          releaseCanvas(canvas)
+        }
+      }
+      const byteLength = dataUrlByteLength(dataUrl)
+      const result: MarkupComposeResult = {
+        dataUrl,
+        mimeType: 'image/png',
+        width,
+        height,
+        byteLength
+      }
+      if (byteLength <= input.maxBytes) {
+        return result
+      }
+      smallest = result
     }
-    if (byteLength <= input.maxBytes) {
-      return result
-    }
-    smallest = result
-  }
 
-  // Why: still over the byte budget at the smallest step — return it anyway. It's
-  // a PNG within the pixel budget (every step is), so the clipboard handler
-  // accepts it; a slightly large attachment beats dropping the user's markup.
-  if (!smallest) {
-    // Unreachable: MARKUP_DOWNSCALE_STEPS is non-empty, so the loop always sets it.
-    throw new Error('markup compose: no downscale step produced output')
+    // Keep the smallest PNG even above the byte target; its dimensions still meet the clipboard pixel limit.
+    if (!smallest) {
+      throw new Error('markup compose: no downscale step produced output')
+    }
+    return smallest
+  } finally {
+    releaseCanvas(composite)
   }
-  return smallest
 }

@@ -3,7 +3,7 @@
 const hosts = new Set<HTMLElement>()
 let uiHost: HTMLElement | null = null
 
-/** The toolbar/overlay host; the picker host is slotted just before it in tree order. */
+/** The palette/overlay host; the picker host is slotted just before it in tree order. */
 export function setUiHost(host: HTMLElement | null): void {
   uiHost = host
 }
@@ -17,19 +17,30 @@ export function registerOwnHost(host: HTMLElement): () => void {
   return () => hosts.delete(host)
 }
 
+/** The annotation viewport bridge's badge host (viewport-bridge-core.js), also our own UI. */
+export const ANNOTATION_OVERLAY_HOST_SELECTOR = '[data-orca-browser-annotation-overlay]'
+
 export function isOwnElement(el: Element): boolean {
   for (const host of hosts) {
     if (host === el || host.contains(el)) {
       return true
     }
   }
-  return false
+  return Boolean(el.closest?.(ANNOTATION_OVERLAY_HOST_SELECTOR))
+}
+
+/** Every host the extension draws into: registered hosts plus the bridge's badge overlay. */
+export function getOwnOverlayNodes(): HTMLElement[] {
+  return [
+    ...hosts,
+    ...document.querySelectorAll<HTMLElement>(ANNOTATION_OVERLAY_HOST_SELECTOR)
+  ]
 }
 
 /** Hides every registered host and returns a function that restores them. */
 export function hideOwnHosts(): () => void {
   const previous = new Map<HTMLElement, string>()
-  for (const host of hosts) {
+  for (const host of getOwnOverlayNodes()) {
     previous.set(host, host.style.display)
     host.style.display = 'none'
   }

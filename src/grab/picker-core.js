@@ -1,19 +1,38 @@
-// Ported from Orca (MIT, (c) 2026 Lovecast Inc.): src/main/browser/grab-guest-*.ts.
-// Generated from Orca's ARM script and kept as ES5-style JS so the extraction logic, budgets
-// and regexes stay byte-for-byte comparable with upstream. Changes from upstream:
-//  - wrapped in installPicker() and returns the picker API instead of writing window.__orcaGrab
-//  - React fiber reads go through bridge.getReactMetadata (they need the page's MAIN world)
-//  - hit-testing ignores the extension's own UI via bridge.isOwnElement
+// Ported from Orca (MIT, (c) 2026 Lovecast Inc.) at 7922f6f: GRAB_GUEST_ARM_SCRIPT from
+// src/main/browser/element-grab/grab-guest-script.ts (foundation + browser-composed-tree-script +
+// browser-picker-frame-dom + content + element-context + react + overlay, with the overlay's
+// dom-nav, label-placement, selection-tracking and pick-control sub-scripts).
+// Generated from that script and kept textually comparable with upstream so the extraction
+// logic, budgets and regexes stay byte-for-byte reviewable. Changes from upstream:
+//  - wrapped in installPicker(bridge, options); returns { host, control, ... } instead of being
+//    evaluated for its completion value. `control` is upstream's private control function,
+//    unchanged. installPicker(bridge, { input: false }) skips every install-time side effect (host
+//    attach, top-layer overlay, window listeners) and returns only { extractPayload,
+//    describeElement }, for a helper that must never take the frame's input
+//  - React fiber reads go through bridge.getReactMetadata (they need the page's MAIN world), so
+//    the react script's fiber walk is left out here (see react-probe-core.js)
+//  - the extension's own UI (bridge.isOwnElement) is never hit-tested (also inside
+//    pickerFrameDom.hit), never a DOM-nav stop, and its pointer, press and key events are left
+//    alone: in Orca the palette lives outside the guest page, here it shares the document
+//  - the 'hide' pick action hides bridge.overlayNodes() (the extension's own hosts) instead of
+//    Orca's [data-orca-browser-annotation-overlay] nodes
+//  - host id and data-* attributes renamed (__element-grab-host, data-element-grab-*)
 //  - the caller re-slots the host before the extension UI host (see browser-api.ts)
-//  - bridge.delegateHit lets the caller resolve a hit inside an iframe and draw its box with
-//    showDelegatedHighlight; describeElement exposes the hover label for the frame side
-//  - host id / selection marker attribute renamed
+//  - extension additions, outside upstream's control (see the end of the file): extractPayload
+//    for the Orca parity test, and for frame delegation (frames the picker cannot see into, i.e.
+//    opaque origins, are resolved by the caller, see frame-delegation.ts) bridge.delegateHit,
+//    checked by highlightHit wherever upstream outlines the pointer's hit, plus describeElement,
+//    showDelegatedHighlight, highlightElement and freezeHighlight
 /* eslint-disable */
 // @ts-nocheck
 
-export function installPicker(bridge) {
+export function installPicker(bridge, options) {
   'use strict';
+  // Extension addition: { input: false } only builds the extractor and describer (a subframe
+  // helper): no host attached, no top-layer overlay, no window listeners.
+  var withInput = !options || options.input !== false;
 
+  // Picker state lives only in this closure; the private preload holds the returned control.
   var BUDGET = {
     textSnippetMaxLength: 200,
     nearbyTextEntryMaxLength: 200,
@@ -51,10 +70,19 @@ export function installPicker(bridge) {
     'fontSize', 'fontWeight', 'lineHeight', 'textAlign', 'zIndex'
   ];
 
+  // Mirrors sliceAtCodeUnitLimit: guest scripts cannot import shared code.
+  function sliceCodeUnits(s, limit) {
+    if (limit <= 0) return '';
+    if (s.length <= limit) return s;
+    var code = s.charCodeAt(limit - 1);
+    var end = code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
+    return s.slice(0, end);
+  }
+
   function clampStr(s, max) {
     if (!s || typeof s !== 'string') return '';
     if (s.length <= max) return s;
-    return s.slice(0, max) + ' (truncated)';
+    return sliceCodeUnits(s, max) + ' (truncated)';
   }
 
   function containsSecret(value) {
@@ -123,7 +151,8 @@ export function installPicker(bridge) {
 
   function getBoundedText(el, max) {
     try {
-      var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      var doc = pickerFrameDom.ownerDocument(el) || document;
+      var walker = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       var acc = createTextAccumulator();
       var inspected = 0;
       var node = walker.nextNode();
@@ -132,7 +161,7 @@ export function installPicker(bridge) {
         appendTextSeparator(acc);
         var remaining = max + 20 - acc.text.length - (acc.pendingSpace ? 1 : 0);
         if (remaining <= 0) break;
-        appendNormalizedText(acc, (node.nodeValue || '').slice(0, remaining), max);
+        appendNormalizedText(acc, sliceCodeUnits(node.nodeValue || '', remaining), max);
         node = walker.nextNode();
       }
       return finishAccumulatedText(acc, max);
@@ -145,9 +174,291 @@ export function installPicker(bridge) {
     return getBoundedText(el, BUDGET.textSnippetMaxLength);
   }
 
-  function getSelectedText() {
+  var composedSlotGetter = typeof Element === 'function' && Object.getOwnPropertyDescriptor(Element.prototype, 'assignedSlot');
+  var composedParentGetter = typeof Node === 'function' && Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode');
+  function composedParent(element) {
+    var slot = composedSlotGetter && composedSlotGetter.get ? composedSlotGetter.get.call(element) : element.assignedSlot;
+    if (slot && slot.nodeType === 1 && slot.localName === 'slot') return slot;
+    var parent = composedParentGetter && composedParentGetter.get ? composedParentGetter.get.call(element) : element.parentNode;
+    if (parent && parent.nodeType === 11) return parent.host || null;
+    return parent && parent.nodeType === 1 ? parent : null;
+  }
+const pickerFrameDom = (function createBrowserPickerFrameDom() {
+  return {
+    isNode(value) {
+      return typeof value === "object" && value !== null && "nodeType" in value;
+    },
+    isElement(value) {
+      return this.isNode(value) && value.nodeType === 1;
+    },
+    isDocument(value) {
+      return this.isNode(value) && value.nodeType === 9;
+    },
+    isShadowRoot(value) {
+      return this.isNode(value) && value.nodeType === 11 && "host" in value;
+    },
+    nativeProp(key, target) {
+      try {
+        if (!target) {
+          return void 0;
+        }
+        const proto = (key === "assignedSlot" ? globalThis.Element : globalThis.Node)?.prototype;
+        const getter = proto ? Object.getOwnPropertyDescriptor(proto, key)?.get : void 0;
+        const value = getter ? getter.call(target) : void 0;
+        return value !== void 0 ? value : key === "assignedSlot" ? this.isElement(target) ? target.assignedSlot : void 0 : target[key];
+      } catch {
+        return void 0;
+      }
+    },
+    eachSafe(items, fn) {
+      for (const item of items) {
+        try {
+          fn(item);
+        } catch {
+        }
+      }
+    },
+    px(a, b) {
+      return Number.parseFloat(a) + (b ? Number.parseFloat(b) : 0);
+    },
+    ownerDocument(node) {
+      const doc = this.nativeProp("ownerDocument", node);
+      return this.isDocument(doc) ? doc : null;
+    },
+    isConnected(node) {
+      return Boolean(this.nativeProp("isConnected", node));
+    },
+    parentNode(node) {
+      const p = this.nativeProp("parentNode", node);
+      return this.isNode(p) && typeof p.nodeType === "number" ? p : null;
+    },
+    parentElement(node) {
+      const p = this.parentNode(node);
+      return this.isElement(p) ? p : null;
+    },
+    shadowRoot(el) {
+      try {
+        return this.isShadowRoot(el.shadowRoot) ? el.shadowRoot : null;
+      } catch {
+        return null;
+      }
+    },
+    parent(el) {
+      const slot = this.nativeProp("assignedSlot", el);
+      const parent = this.isElement(slot) && slot.localName === "slot" ? slot : this.parentNode(el);
+      const resolved = this.isShadowRoot(parent) ? parent.host : parent;
+      return this.isElement(resolved) ? resolved : null;
+    },
+    childDocument(element) {
+      try {
+        const isFrame = element.namespaceURI === "http://www.w3.org/1999/xhtml" && (element.localName === "iframe" || element.localName === "frame");
+        const doc = isFrame && "contentDocument" in element ? element.contentDocument : null;
+        return this.isDocument(doc) ? doc : null;
+      } catch {
+        return null;
+      }
+    },
+    framesTo(owner, root) {
+      if (!this.isDocument(owner)) {
+        return null;
+      }
+      const frames = [];
+      const seen = /* @__PURE__ */ new Set();
+      try {
+        for (let current = owner; current !== root; ) {
+          if (!current || seen.has(current)) {
+            return null;
+          }
+          seen.add(current);
+          const frame = current.defaultView?.frameElement ?? null;
+          if (!frame || !this.isConnected(frame) || this.childDocument(frame) !== current) {
+            return null;
+          }
+          frames.push(frame);
+          current = this.ownerDocument(frame);
+        }
+        return frames;
+      } catch {
+        return null;
+      }
+    },
+    frameBounds(frame, child, cache) {
+      if (cache?.has(frame)) {
+        return cache.get(frame) ?? null;
+      }
+      const bounds = this.measureFrame(frame, child);
+      cache?.set(frame, bounds);
+      return bounds;
+    },
+    measureFrame(frame, child) {
+      const view = child.defaultView;
+      const outer = this.ownerDocument(frame)?.defaultView;
+      if (!view?.innerWidth || !view.innerHeight || !outer) {
+        return null;
+      }
+      try {
+        const box = frame.getBoundingClientRect();
+        const style = outer.getComputedStyle(frame);
+        const seen = /* @__PURE__ */ new Set();
+        for (let node = frame; node && !seen.has(node); node = this.parent(node)) {
+          seen.add(node);
+          const computed = node === frame ? style : outer.getComputedStyle(node);
+          const transform = computed.transform;
+          if (transform && transform !== "none") {
+            const m = typeof DOMMatrixReadOnly === "function" ? new DOMMatrixReadOnly(transform) : null;
+            if (!m?.is2D || m.b || m.c || m.a <= 0 || m.d <= 0) {
+              return null;
+            }
+          }
+          if (computed.rotate && computed.rotate !== "none" && computed.rotate !== "0deg" || computed.scale?.split(/\s+/).some((v) => Number.parseFloat(v) <= 0) || computed.perspective && computed.perspective !== "none" || computed.offsetPath && computed.offsetPath !== "none") {
+            return null;
+          }
+        }
+        const left = this.px(style.borderLeftWidth, style.paddingLeft);
+        const right = this.px(style.borderRightWidth, style.paddingRight);
+        const top = this.px(style.borderTopWidth, style.paddingTop);
+        const bottom = this.px(style.borderBottomWidth, style.paddingBottom);
+        const width = this.px(style.width) + (style.boxSizing === "border-box" ? 0 : left + right);
+        const height = this.px(style.height) + (style.boxSizing === "border-box" ? 0 : top + bottom);
+        if (!(width > left + right && height > top + bottom && box.width > 0 && box.height > 0)) {
+          return null;
+        }
+        const sx = box.width / width;
+        const sy = box.height / height;
+        const vw = (width - left - right) * sx;
+        const vh = (height - top - bottom) * sy;
+        return {
+          x: box.x + left * sx,
+          y: box.y + top * sy,
+          width: vw,
+          height: vh,
+          scaleX: vw / view.innerWidth,
+          scaleY: vh / view.innerHeight
+        };
+      } catch {
+        return null;
+      }
+    },
+    hit(root, x, y, boundsCache) {
+      let scope = root;
+      let last = null;
+      let backgroundHost = null;
+      try {
+        for (let depth = 0; depth < 64; depth += 1) {
+          if (typeof scope.elementFromPoint !== "function") {
+            return last;
+          }
+          const element = scope.elementFromPoint(x, y);
+          if (element && bridge.isOwnElement(element)) {
+            return last;
+          }
+          if (!element || element === last || element === backgroundHost) {
+            return last;
+          }
+          backgroundHost = null;
+          const doc = this.ownerDocument(element);
+          const shadow = this.shadowRoot(element);
+          if (scope !== root && doc && (element === doc.body || element === doc.documentElement)) {
+            if (!shadow) {
+              return last;
+            }
+            backgroundHost = element;
+            scope = shadow;
+            continue;
+          }
+          last = element;
+          if (shadow) {
+            scope = shadow;
+            continue;
+          }
+          const child = this.childDocument(element);
+          const bounds = child && this.frameBounds(element, child, boundsCache);
+          if (!child || !bounds) {
+            return last;
+          }
+          x = (x - bounds.x) / bounds.scaleX;
+          y = (y - bounds.y) / bounds.scaleY;
+          scope = child;
+        }
+      } catch {
+      }
+      return last;
+    },
+    rect(element, root, clip = "visible", boundsCache) {
+      const owner = this.isConnected(element) ? this.ownerDocument(element) : null;
+      const frames = this.framesTo(owner, root);
+      if (!frames || !owner) {
+        return null;
+      }
+      try {
+        let rect = element.getBoundingClientRect();
+        let child = owner;
+        for (const frame of frames) {
+          const bounds = this.frameBounds(frame, child, boundsCache);
+          const frameOwner = bounds ? this.ownerDocument(frame) : null;
+          if (!bounds || !frameOwner) {
+            return null;
+          }
+          const left = Math.min(bounds.width, Math.max(0, rect.left * bounds.scaleX));
+          const top = Math.min(bounds.height, Math.max(0, rect.top * bounds.scaleY));
+          const right = Math.max(0, Math.min(bounds.width, rect.right * bounds.scaleX));
+          const bottom = Math.max(0, Math.min(bounds.height, rect.bottom * bounds.scaleY));
+          if (clip === "visible" && (right <= left || bottom <= top)) {
+            return null;
+          }
+          rect = new DOMRect(
+            bounds.x + left,
+            bounds.y + top,
+            Math.max(0, right - left),
+            Math.max(0, bottom - top)
+          );
+          child = frameOwner;
+        }
+        return rect;
+      } catch {
+        return null;
+      }
+    },
+    // Every box and event (type, capture) that can move the element.
+    watchTargets(element, root) {
+      const frames = this.framesTo(this.ownerDocument(element), root) ?? [];
+      const boxes = /* @__PURE__ */ new Set([element, ...frames]);
+      const listeners = frames.map((frame) => [frame, "load", false]);
+      for (const node of [element, ...frames]) {
+        const doc = this.ownerDocument(node);
+        if (doc?.defaultView) {
+          listeners.push([doc.defaultView, "scroll", true], [doc.defaultView, "resize", false]);
+          this.eachSafe(doc.documentElement ? [doc.documentElement] : [], (el) => boxes.add(el));
+        }
+        const seen = /* @__PURE__ */ new Set();
+        for (let anc = node; anc && !seen.has(anc); anc = this.parent(anc)) {
+          seen.add(anc);
+          const parent = this.parentNode(anc);
+          if (this.isShadowRoot(parent)) {
+            listeners.push([parent, "scroll", true]);
+          }
+        }
+      }
+      return { frames, boxes, listeners };
+    },
+    observe(element, root, refresh) {
+      const { boxes, listeners } = this.watchTargets(element, root);
+      const resize = typeof ResizeObserver === "function" ? new ResizeObserver(refresh) : null;
+      this.eachSafe(boxes, (n) => resize?.observe(n, { box: "border-box" }));
+      this.eachSafe(listeners, ([t, type, capture]) => t.addEventListener(type, refresh, capture));
+      return () => {
+        this.eachSafe(resize ? [resize] : [], (r) => r.disconnect());
+        this.eachSafe(
+          listeners,
+          ([t, type, capture]) => t.removeEventListener(type, refresh, capture)
+        );
+      };
+    }
+  };
+})();
+  function getSelectedText(doc) {
     try {
-      var selection = window.getSelection ? window.getSelection() : null;
+      var selection = doc.getSelection();
       if (!selection || selection.rangeCount === 0) return '';
       var acc = createTextAccumulator();
       var inspected = 0;
@@ -158,7 +469,7 @@ export function installPicker(bridge) {
       ) {
         var range = selection.getRangeAt(i);
         var walkerRoot = range.commonAncestorContainer;
-        var walker = document.createTreeWalker(
+        var walker = doc.createTreeWalker(
           walkerRoot,
           NodeFilter.SHOW_TEXT,
           {
@@ -186,13 +497,10 @@ export function installPicker(bridge) {
           if (value) {
             var start = textNode === range.startContainer ? range.startOffset : 0;
             var end = textNode === range.endContainer ? range.endOffset : value.length;
-            if (end > start + remaining) {
-              end = start + remaining;
-            }
             if (textNode === range.startContainer) {
               start = Math.min(start, value.length);
             }
-            value = value.slice(start, end);
+            value = sliceCodeUnits(value.slice(start, end), remaining);
             appendNormalizedText(acc, value, BUDGET.selectedTextMaxLength);
           }
           node = walker.nextNode();
@@ -278,8 +586,9 @@ export function installPicker(bridge) {
     } else if (ariaLabelledBy) {
       var parts = getAriaLabelledByIds(ariaLabelledBy);
       var names = [];
+      var doc = pickerFrameDom.ownerDocument(el) || document;
       for (var i = 0; i < parts.length; i++) {
-        var ref = document.getElementById(parts[i]);
+        var ref = doc.getElementById(parts[i]);
         if (ref) names.push(getBoundedText(ref, 100));
       }
       if (names.length) accessibleName = names.join(' ');
@@ -302,7 +611,8 @@ export function installPicker(bridge) {
   }
 
   function getComputedStyleSubset(el) {
-    var cs = window.getComputedStyle(el);
+    var doc = pickerFrameDom.ownerDocument(el) || document;
+    var cs = (doc.defaultView || window).getComputedStyle(el);
     var result = {};
     for (var i = 0; i < STYLE_PROPS.length; i++) {
       result[STYLE_PROPS[i]] = cs.getPropertyValue(
@@ -350,9 +660,9 @@ export function installPicker(bridge) {
     return tag;
   }
 
-  function isUniqueSelector(selector) {
+  function isUniqueSelector(doc, selector) {
     try {
-      return document.querySelectorAll(selector).length === 1;
+      return doc.querySelectorAll(selector).length === 1;
     } catch(e) {
       return false;
     }
@@ -379,15 +689,16 @@ export function installPicker(bridge) {
   function buildSelector(el) {
     var parts = [];
     var current = el;
-    while (current && current.nodeType === Node.ELEMENT_NODE && current !== document.body && parts.length < 10) {
+    var doc = pickerFrameDom.ownerDocument(el) || document;
+    while (current && current.nodeType === Node.ELEMENT_NODE && current !== doc.body && parts.length < 10) {
       var part = buildSelectorPart(current);
-      var parent = current.parentElement;
-      if (parent && !isUniqueSelector(parts.concat([part]).reverse().join(' > '))) {
+      var parent = pickerFrameDom.parentElement(current);
+      if (parent && !isUniqueSelector(doc, parts.concat([part]).reverse().join(' > '))) {
         part += getNthOfTypeSuffix(current);
       }
       parts.unshift(part);
       var selector = parts.join(' > ');
-      if (isUniqueSelector(selector)) {
+      if (isUniqueSelector(doc, selector)) {
         return clampStr(selector, BUDGET.selectorMaxLength);
       }
       current = parent;
@@ -398,7 +709,8 @@ export function installPicker(bridge) {
   function buildReadablePath(el) {
     var parts = [];
     var current = el;
-    while (current && current !== document.documentElement && parts.length < 6) {
+    var root = (pickerFrameDom.ownerDocument(el) || document).documentElement;
+    while (current && current !== root && parts.length < 6) {
       var tag = current.tagName.toLowerCase();
       if (tag === 'html' || tag === 'body') break;
       var label = tag;
@@ -415,7 +727,7 @@ export function installPicker(bridge) {
         label = '.' + cssEscape(stableClasses[0]);
       }
       parts.unshift(label);
-      current = current.parentElement;
+      current = pickerFrameDom.parentElement(current);
     }
     return clampStr(parts.join(' > '), BUDGET.pathMaxLength);
   }
@@ -423,16 +735,17 @@ export function installPicker(bridge) {
   function buildFullPath(el) {
     var parts = [];
     var current = el;
-    while (current && current.nodeType === Node.ELEMENT_NODE && current !== document.documentElement && parts.length < 20) {
+    var root = (pickerFrameDom.ownerDocument(el) || document).documentElement;
+    while (current && current.nodeType === Node.ELEMENT_NODE && current !== root && parts.length < 20) {
       parts.unshift(buildSelectorPart(current));
-      current = current.parentElement;
+      current = pickerFrameDom.parentElement(current);
     }
     return clampStr(parts.join(' > '), BUDGET.pathMaxLength);
   }
 
   function getNearbyText(el) {
     var results = [];
-    var parent = el.parentElement;
+    var parent = pickerFrameDom.parentElement(el);
     if (!parent) return results;
 
     function addSiblingText(sibling) {
@@ -473,18 +786,19 @@ export function installPicker(bridge) {
 
   function getAncestorPath(el) {
     var path = [];
-    var current = el.parentElement;
-    while (current && current !== document.documentElement && path.length < BUDGET.ancestorPathMaxEntries) {
+    var current = pickerFrameDom.parentElement(el);
+    var root = (pickerFrameDom.ownerDocument(el) || document).documentElement;
+    while (current && current !== root && path.length < BUDGET.ancestorPathMaxEntries) {
       var tag = current.tagName.toLowerCase();
       var role = current.getAttribute('role');
       path.push(role ? tag + '[role=' + role + ']' : tag);
-      current = current.parentElement;
+      current = pickerFrameDom.parentElement(current);
     }
     return path;
   }
 
   function getNearbyElements(el) {
-    var parent = el.parentElement;
+    var parent = pickerFrameDom.parentElement(el);
     if (!parent) return [];
     var result = [];
 
@@ -533,13 +847,33 @@ export function installPicker(bridge) {
     while (current && current !== document.body) {
       var position = window.getComputedStyle(current).position;
       if (position === 'fixed' || position === 'sticky') return true;
-      current = current.parentElement;
+      // Cross into the host so a fixed web component still counts for elements inside it.
+      current = composedParent(current);
     }
     return false;
   }
 
+  function buildScopedFrameSelector(frame) {
+    var parts = [];
+    for (var current = frame; current; ) {
+      parts.unshift(buildSelector(current));
+      var root = current.getRootNode ? current.getRootNode() : null;
+      current = root && root.nodeType === 11 && root.host ? root.host : null;
+    }
+    return parts.join(' \u2192 ');
+  }
+
   function extractPayload(el) {
-    var rect = el.getBoundingClientRect();
+    var rect = pickerFrameDom.rect(el, document);
+    if (!rect) throw new Error('Element is outside the picker viewport');
+    var doc = pickerFrameDom.ownerDocument(el) || document;
+    var frames = pickerFrameDom.framesTo(doc, document) || [];
+    var outerFrame = frames[frames.length - 1];
+    var framePath = frames.slice().reverse().map(buildScopedFrameSelector);
+    var readablePath = buildReadablePath(el);
+    var rawFullPath = buildFullPath(el);
+    var elementPath = (readablePath ? framePath.concat(readablePath) : framePath).join(' \u2192 ');
+    var fullPath = (rawFullPath ? framePath.concat(rawFullPath) : framePath).join(' \u2192 ');
     var react = bridge.getReactMetadata(el);
     return {
       page: {
@@ -555,14 +889,14 @@ export function installPicker(bridge) {
       target: {
         tagName: el.tagName.toLowerCase(),
         selector: buildSelector(el),
-        elementPath: buildReadablePath(el),
-        fullPath: buildFullPath(el),
+        elementPath: clampStr(elementPath, BUDGET.pathMaxLength),
+        fullPath: clampStr(fullPath, BUDGET.pathMaxLength),
         cssClasses: containsSecret(el.getAttribute('class') || '')
           ? '[redacted]'
           : clampStr(el.getAttribute('class') || '', BUDGET.cssClassesMaxLength),
         nearbyElements: getNearbyElements(el),
-        selectedText: getSelectedText() || null,
-        isFixed: isElementFixed(el),
+        selectedText: getSelectedText(doc) || null,
+        isFixed: isElementFixed(outerFrame || el),
         reactComponents: react.reactComponents,
         sourceFile: react.sourceFile,
         textSnippet: getTextSnippet(el),
@@ -593,12 +927,15 @@ export function installPicker(bridge) {
   var host = document.createElement('div');
   host.id = '__element-grab-host';
   host.style.cssText = 'position:fixed;top:0;left:0;width:100vw;height:100vh;z-index:2147483647;pointer-events:all;cursor:crosshair;';
-  document.documentElement.appendChild(host);
+  if (withInput) document.documentElement.appendChild(host);
+
 
   var shadow = host.attachShadow({ mode: 'closed' });
 
+  // The top layer paints the outline above modal dialogs, popovers and fullscreen elements.
   var overlay = document.createElement('div');
-  overlay.style.cssText = 'position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;';
+  overlay.popover = 'manual';
+  overlay.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;max-width:none;max-height:none;margin:0;padding:0;border:0;background:transparent;overflow:visible;pointer-events:none;';
   shadow.appendChild(overlay);
 
   // A light border and dark shadow keep the outline legible on arbitrary page backgrounds.
@@ -611,83 +948,351 @@ export function installPicker(bridge) {
   overlay.appendChild(hoverLabel);
 
   var currentEl = null;
+  // Where Orca's annotate palette covers the page, in the page frame's pixels (see setLabelAvoidArea).
+  var labelAvoidArea = null;
+  var LABEL_SPACE = 28;
 
-  function hideHighlight() {
-    highlightBox.style.display = 'none';
-    hoverLabel.style.display = 'none';
+  function labelAvoidRect() {
+    var area = labelAvoidArea;
+    if (!area) return null;
+    // Orca measures in its own pixels; the page's differ by its zoom (and any device emulation scale).
+    var sx = window.innerWidth / area.frameWidth;
+    var sy = window.innerHeight / area.frameHeight;
+    return {
+      left: area.x * sx - 4,
+      top: area.y * sy - 4,
+      right: (area.x + area.width) * sx + 4,
+      bottom: (area.y + area.height) * sy + 4
+    };
   }
 
-  function updateHighlight(el) {
-    if (!el || el === document.documentElement || el === document.body) {
-      hideHighlight();
+  function labelFits(left, top, width, avoid) {
+    if (top < 0 || top + LABEL_SPACE > window.innerHeight) return false;
+    return !avoid || left >= avoid.right || left + width <= avoid.left || top >= avoid.bottom || top + LABEL_SPACE <= avoid.top;
+  }
+
+  // Below the element, else above it, else beside the palette, else just under it: never under the palette.
+  function placeLabel(rect) {
+    hoverLabel.style.maxWidth = Math.max(0, window.innerWidth - 8) + 'px';
+    hoverLabel.style.boxSizing = 'border-box';
+    var width = Math.min(hoverLabel.offsetWidth || 160, Math.max(0, window.innerWidth - 8));
+    // Starts at the element, but never runs past the viewport's right edge.
+    var left = Math.max(4, Math.min(rect.x, window.innerWidth - width - 4));
+    var below = rect.bottom + 6;
+    var above = rect.top - LABEL_SPACE;
+    var avoid = labelAvoidRect();
+    var tops = [below, above];
+    for (var i = 0; i < tops.length; i++) {
+      if (labelFits(left, tops[i], width, avoid)) return { left: left, top: tops[i] };
+    }
+    var fallbackTop = below + LABEL_SPACE > window.innerHeight ? above : below;
+    fallbackTop = Math.min(Math.max(0, fallbackTop), window.innerHeight - LABEL_SPACE);
+    if (avoid) {
+      var besideLefts = [avoid.right, avoid.left - width];
+      for (var j = 0; j < besideLefts.length; j++) {
+        var besideLeft = besideLefts[j];
+        if (besideLeft >= 4 && besideLeft + width <= window.innerWidth - 4 && labelFits(besideLeft, fallbackTop, width, avoid)) {
+          return { left: besideLeft, top: fallbackTop };
+        }
+      }
+      var under = Math.min(avoid.bottom, window.innerHeight - LABEL_SPACE);
+      if (labelFits(left, under, width, avoid)) return { left: left, top: under };
+    }
+    return { left: left, top: fallbackTop };
+  }
+
+  var NAV_SKIP_TAGS = { HTML: 1, BODY: 1, HEAD: 1, SCRIPT: 1, STYLE: 1, NOSCRIPT: 1, TEMPLATE: 1, LINK: 1, META: 1 };
+  var NAV_POINTER_THRESHOLD_SQ = 36;
+  var navActive = false;
+  var navPointerAnchor = null;
+  var navDescentHistory = [];
+
+  function isSelectableNavEl(el) {
+    if (!el || !pickerFrameDom.isConnected(el) || el.nodeType !== 1) return false;
+    var tag = el.tagName ? el.tagName.toUpperCase() : '';
+    if (NAV_SKIP_TAGS[tag]) return false;
+    if (el.id === '__element-grab-host' || bridge.isOwnElement(el)) return false;
+    return true;
+  }
+
+  function hasVisibleNavBox(el) {
+    try {
+      var r = el.getBoundingClientRect();
+      return r.width > 0 || r.height > 0;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function findFirstSelectableChild(el) {
+    var lists = [];
+    try {
+      var shadow = pickerFrameDom.shadowRoot(el);
+      if (shadow && shadow.children && shadow.children.length > 0) {
+        lists.push(shadow.children);
+      }
+    } catch (e) {}
+    if (el.children) lists.push(el.children);
+    var fallback = null;
+    for (var l = 0; l < lists.length; l++) {
+      var list = lists[l];
+      for (var i = 0; i < list.length; i++) {
+        var child = list[i];
+        if (!isSelectableNavEl(child)) continue;
+        if (!fallback) fallback = child;
+        if (hasVisibleNavBox(child)) return child;
+      }
+    }
+    return fallback;
+  }
+
+  function findSelectableSibling(el, dir) {
+    var cursor = dir === 'left' ? el.previousElementSibling : el.nextElementSibling;
+    var fallback = null;
+    while (cursor) {
+      if (isSelectableNavEl(cursor)) {
+        if (!fallback) fallback = cursor;
+        if (hasVisibleNavBox(cursor)) return cursor;
+      }
+      cursor = dir === 'left' ? cursor.previousElementSibling : cursor.nextElementSibling;
+    }
+    return fallback;
+  }
+
+  function resetDomNav() {
+    navActive = false;
+    navPointerAnchor = null;
+    navDescentHistory = [];
+  }
+
+  function stepDomNav(direction, seedEl) {
+    var base = (currentEl && isSelectableNavEl(currentEl)) ? currentEl : (isSelectableNavEl(seedEl) ? seedEl : null);
+    if (!base) return null;
+    var next = null;
+    if (direction === 'up') {
+      var parent = composedParent(base);
+      while (parent && !isSelectableNavEl(parent)) {
+        var parentDoc = pickerFrameDom.ownerDocument(parent);
+        if (parentDoc && (parent === parentDoc.body || parent === parentDoc.documentElement)) {
+          parent = null;
+          break;
+        }
+        parent = composedParent(parent);
+      }
+      if (parent) {
+        if (navDescentHistory.length >= 64) navDescentHistory.shift();
+        navDescentHistory.push(base);
+        next = parent;
+      }
+    } else if (direction === 'down') {
+      while (navDescentHistory.length > 0) {
+        var remembered = navDescentHistory.pop();
+        if (isSelectableNavEl(remembered) && composedParent(remembered) === base) {
+          next = remembered;
+          break;
+        }
+      }
+      if (!next) next = findFirstSelectableChild(base);
+    } else if (direction === 'left' || direction === 'right') {
+      next = findSelectableSibling(base, direction);
+      if (next) navDescentHistory = [];
+    }
+    if (!navActive && lastPointer) {
+      navPointerAnchor = { x: lastPointer.x, y: lastPointer.y };
+    }
+    navActive = true;
+    return next || base;
+  }
+
+  function isGuestTypingFocus() {
+    var active = document.activeElement;
+    try {
+      while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+        active = active.shadowRoot.activeElement;
+      }
+    } catch (e) {}
+    if (!active) return false;
+    if (active.isContentEditable) return true;
+    var tag = active.tagName || '';
+    if (/^(TEXTAREA|SELECT|IFRAME|FRAME|OBJECT|EMBED)$/.test(tag)) return true;
+    if (tag === 'INPUT') {
+      var type = (active.type || '').toLowerCase();
+      return ['button', 'checkbox', 'radio', 'submit', 'reset', 'image', 'file', 'color', 'range', 'hidden'].indexOf(type) === -1;
+    }
+    return false;
+  }
+
+  function onOverlayKeyDown(e) {
+    if (!e.isTrusted || e.isComposing || e.keyCode === 229 || isGuestTypingFocus()) return;
+    // Keys typed into the extension's own UI belong to it (Orca's palette is outside the page).
+    if (isOwnEventTarget(e)) return;
+    var key = e.key;
+    if ((key === 'ArrowUp' || key === 'ArrowDown' || key === 'ArrowLeft' || key === 'ArrowRight') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      var dir = key === 'ArrowUp' ? 'up' : key === 'ArrowDown' ? 'down' : key === 'ArrowLeft' ? 'left' : 'right';
+      var seed = currentEl || (lastPointer ? hitAt(lastPointer.x, lastPointer.y) : null);
+      var target = stepDomNav(dir, seed);
+      if (target) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        updateHighlight(target);
+      }
+      return;
+    }
+    if (key === 'Enter' && !e.altKey && currentEl && isSelectableNavEl(currentEl)) {
+      var keyboardPick = { type: 'click', clientX: lastPointer ? lastPointer.x : 0, clientY: lastPointer ? lastPointer.y : 0, shiftKey: e.shiftKey, metaKey: e.metaKey, ctrlKey: e.ctrlKey, __orcaKeyboardPick: true };
+      if (grab.handlePickEvent(keyboardPick)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    }
+  }
+
+  function updateHighlight(el, boundsCache) {
+    var doc = el ? pickerFrameDom.ownerDocument(el) : null;
+    var rect = el && doc && el !== doc.documentElement && el !== doc.body
+      ? pickerFrameDom.rect(el, document, 'visible', boundsCache)
+      : null;
+    if (!rect) {
+      highlightBox.style.display = 'none';
+      hoverLabel.style.display = 'none';
       currentEl = null;
       return;
     }
     currentEl = el;
-    var described = describeElement(el);
-    drawHighlight(described.rect, described.label);
-  }
-
-  function describeElement(el) {
-    var rect = el.getBoundingClientRect();
-    var tag = el.tagName.toLowerCase();
-    var role = el.getAttribute('role');
-    var text = getBoundedText(el, 40);
-    if (text.length > 40) text = text.slice(0, 37) + '...';
-    var w = Math.round(rect.width);
-    var h = Math.round(rect.height);
-    var parts = [tag];
-    if (role) parts.push('role=' + role);
-    if (text) parts.push('"' + text + '"');
-    parts.push(w + 'x' + h);
-    return {
-      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-      label: parts.join('  ')
-    };
-  }
-
-  function drawHighlight(rect, label) {
     highlightBox.style.left = rect.x + 'px';
     highlightBox.style.top = rect.y + 'px';
     highlightBox.style.width = rect.width + 'px';
     highlightBox.style.height = rect.height + 'px';
     highlightBox.style.display = 'block';
 
-    hoverLabel.textContent = label;
-
-    var labelY = rect.y + rect.height + 6;
-    if (labelY + 28 > window.innerHeight) {
-      labelY = rect.y - 28;
-    }
-    hoverLabel.style.left = Math.max(4, rect.x) + 'px';
-    hoverLabel.style.top = labelY + 'px';
+    var tag = el.tagName.toLowerCase();
+    var role = el.getAttribute('role');
+    var text = getBoundedText(el, 40);
+    if (text.length > 40) text = sliceCodeUnits(text, 37) + '...';
+    var w = Math.round(rect.width);
+    var h = Math.round(rect.height);
+    var parts = [tag];
+    if (role) parts.push('role=' + role);
+    if (text) parts.push('"' + text + '"');
+    parts.push(w + 'x' + h);
+    hoverLabel.textContent = parts.join('  ');
+    // Shown before placing, so its width is measurable.
     hoverLabel.style.display = 'block';
+    var place = placeLabel(rect);
+    hoverLabel.style.left = place.left + 'px';
+    hoverLabel.style.top = place.top + 'px';
+  }
+
+  var lastPointer = null;
+  var hoverMarked = null;
+  var hoverFrame = 0;
+  function hitAt(x, y, boundsCache) {
+    // Exclude the overlay from hit testing to find the page element underneath.
+    var previous = host.style.pointerEvents;
+    host.style.pointerEvents = 'none';
+    try {
+      return pickerFrameDom.hit(document, x, y, boundsCache);
+    } finally {
+      host.style.pointerEvents = previous;
+    }
+  }
+  // Extension addition: a frame the picker cannot see into (an opaque origin) is resolved by the
+  // caller, which outlines the element inside it with showDelegatedHighlight. Not a pick target.
+  function highlightHit(x, y, boundsCache) {
+    var el = hitAt(x, y, boundsCache);
+    if (el && bridge.delegateHit && bridge.delegateHit(el, x, y)) {
+      currentEl = null;
+      return;
+    }
+    updateHighlight(el, boundsCache);
+  }
+  // The outline follows a frame later; a pick or hover read hit-tests now, like the preload's trusted pointer.
+  function settleHover() {
+    if (navActive && currentEl && isSelectableNavEl(currentEl)) {
+      updateHighlight(currentEl);
+      return;
+    }
+    if (!lastPointer) return;
+    var boundsCache = new Map();
+    highlightHit(lastPointer.x, lastPointer.y, boundsCache);
+  }
+
+  // The extension's UI shares this document: input aimed at it is not a pick or a hover.
+  // The picker's own host takes every page press and move, so it is never "own UI" here.
+  function isOwnEventTarget(e) {
+    var target = e.target;
+    return Boolean(target && target !== host && target.nodeType === 1 && bridge.isOwnElement(target));
   }
 
   function onPointerMove(e) {
-    // Exclude the overlay from hit testing to find the page element underneath.
-    host.style.pointerEvents = 'none';
-    var el = document.elementFromPoint(e.clientX, e.clientY);
-    host.style.pointerEvents = 'all';
-    if (el && !bridge.isOwnElement(el)) {
-      // An iframe the caller can see into draws its own box via showDelegatedHighlight.
-      if (bridge.delegateHit && bridge.delegateHit(el, e.clientX, e.clientY)) return;
-      requestAnimationFrame(function() { updateHighlight(el); });
+    // Over the extension's UI the pointer has left the page, as it leaves Orca's guest.
+    if (isOwnEventTarget(e)) return;
+    lastPointer = { x: e.clientX, y: e.clientY };
+    if (navActive) {
+      if (navPointerAnchor) {
+        var dx = e.clientX - navPointerAnchor.x;
+        var dy = e.clientY - navPointerAnchor.y;
+        if (dx * dx + dy * dy < NAV_POINTER_THRESHOLD_SQ) return;
+      }
+      resetDomNav();
+    }
+    if (!hoverFrame) {
+      hoverFrame = requestAnimationFrame(function() {
+        hoverFrame = 0;
+        if (navActive || !lastPointer) return;
+        var boundsCache = new Map();
+        highlightHit(lastPointer.x, lastPointer.y, boundsCache);
+      });
     }
   }
 
-  host.addEventListener('mousemove', onPointerMove);
+  // Later top-layer content stacks above the outline until it is shown again.
+  function raiseOverlay(e) {
+    if (e.type === 'toggle' && e.newState !== 'open') return;
+    overlay.hidePopover();
+    overlay.showPopover();
+  }
+
+  // Top-layer content covers the host and a modal dialog makes it inert, so the page gets that input directly.
+  var PRESS_EVENTS = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'dblclick', 'auxclick', 'click', 'contextmenu'];
+  function onPress(e) {
+    // Page-scripted clicks and keyboard activation (click detail 0, contextmenu button -1) keep their default.
+    if (!e.isTrusted || (e.type === 'click' && e.detail === 0) || (e.type === 'contextmenu' && e.button === -1)) return;
+    if (isOwnEventTarget(e)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.type === 'click' || e.type === 'contextmenu') grab.handlePickEvent(e);
+  }
+
+  function stopPointerInput() {
+    if (hoverFrame) {
+      cancelAnimationFrame(hoverFrame);
+      hoverFrame = 0;
+    }
+    window.removeEventListener('mousemove', onPointerMove, true);
+    window.removeEventListener('keydown', onOverlayKeyDown, true);
+    PRESS_EVENTS.forEach(function(type) { window.removeEventListener(type, onPress, true); });
+  }
+
+  if (withInput) {
+  overlay.showPopover();
+  window.addEventListener('toggle', raiseOverlay, true);
+  window.addEventListener('fullscreenchange', raiseOverlay, true);
+  window.addEventListener('mousemove', onPointerMove, true);
+  window.addEventListener('keydown', onOverlayKeyDown, true);
+  PRESS_EVENTS.forEach(function(type) { window.addEventListener(type, onPress, true); });
+  }
 
   var selectedAttribute = "data-element-grab-selected";
   var selectedEl = null;
   var selectedValue = null;
   var previousSelectedValue = null;
   var frozenFrame = 0;
-  var frozenResizeObserver = null;
+  var stopWatchingSelection = null;
 
   function refreshFrozenHighlight() {
     frozenFrame = 0;
-    if (selectedEl && selectedEl.isConnected) {
+    if (selectedEl && pickerFrameDom.isConnected(selectedEl)) {
       updateHighlight(selectedEl);
     } else {
       highlightBox.style.display = 'none';
@@ -700,16 +1305,16 @@ export function installPicker(bridge) {
   }
 
   function stopTrackingSelection() {
-    window.removeEventListener('scroll', scheduleFrozenHighlight, true);
-    window.removeEventListener('resize', scheduleFrozenHighlight, true);
-    if (frozenResizeObserver) frozenResizeObserver.disconnect();
-    frozenResizeObserver = null;
+    if (stopWatchingSelection) stopWatchingSelection();
+    stopWatchingSelection = null;
     if (frozenFrame) cancelAnimationFrame(frozenFrame);
     frozenFrame = 0;
-    if (selectedEl && selectedEl.getAttribute(selectedAttribute) === selectedValue) {
+    if (selectedEl) {
       try {
-        if (previousSelectedValue === null) selectedEl.removeAttribute(selectedAttribute);
-        else selectedEl.setAttribute(selectedAttribute, previousSelectedValue);
+        if (selectedEl.getAttribute(selectedAttribute) === selectedValue) {
+          if (previousSelectedValue === null) selectedEl.removeAttribute(selectedAttribute);
+          else selectedEl.setAttribute(selectedAttribute, previousSelectedValue);
+        }
       } catch(e) {}
     }
     selectedEl = null;
@@ -717,50 +1322,292 @@ export function installPicker(bridge) {
     previousSelectedValue = null;
   }
 
-  var api = {
-    host: host,
-    extractPayload: extractPayload,
-    describeElement: describeElement,
-    getCurrentElement: function() { return currentEl; },
-    // Outline a box the caller measured inside an iframe; null hides the outline. Clears the
-    // current element, so the caller owns the selection until the next own hit.
-    showDelegatedHighlight: function(rect, label) {
-      currentEl = null;
-      if (rect) drawHighlight(rect, label);
-      else hideHighlight();
+  var tempAdditiveMark = null;
+  function clearTempAdditiveMark() {
+    if (!tempAdditiveMark) return;
+    try {
+      if (tempAdditiveMark.el.getAttribute(selectedAttribute) === tempAdditiveMark.value) {
+        if (tempAdditiveMark.prev === null) tempAdditiveMark.el.removeAttribute(selectedAttribute);
+        else tempAdditiveMark.el.setAttribute(selectedAttribute, tempAdditiveMark.prev);
+      }
+    } catch (e) {}
+    tempAdditiveMark = null;
+  }
+
+  function applyFrozenSelection(el, selectionId) {
+    stopTrackingSelection();
+    selectedEl = el;
+    if (!selectedEl) return;
+    previousSelectedValue = selectedEl.getAttribute(selectedAttribute);
+    selectedValue = selectionId;
+    selectedEl.setAttribute(selectedAttribute, selectionId);
+    highlightBox.style.transition = 'none';
+    stopWatchingSelection = pickerFrameDom.observe(selectedEl, document, scheduleFrozenHighlight);
+  }
+
+    function pickControl(element, payload, contextMenu, additive) {
+    var original = new WeakRef(element);
+    var initialDoc = pickerFrameDom.ownerDocument(element);
+    var originalDocument = initialDoc ? new WeakRef(initialDoc) : null;
+    var response = { payload: payload, contextMenu: contextMenu, additive: Boolean(additive) };
+    var hidden = null;
+    function isOriginalPresent(target) {
+      var owner = originalDocument ? originalDocument.deref() : null;
+      return Boolean(
+        target &&
+        owner &&
+        pickerFrameDom.isConnected(target) &&
+        pickerFrameDom.ownerDocument(target) === owner &&
+        pickerFrameDom.framesTo(owner, document)
+      );
+    }
+    function snapshot() {
+      var target = original.deref();
+      if (!isOriginalPresent(target)) return false;
+      var rect = pickerFrameDom.rect(target, document);
+      return rect ? { x: rect.x, y: rect.y, width: rect.width, height: rect.height, viewportWidth: window.innerWidth } : false;
+    }
+    return function(action, id) {
+      if (action === 'payload') { var result = response; response = null; return result; }
+      if (action === 'present') {
+        return isOriginalPresent(original.deref());
+      }
+      if (action === 'snapshot') return snapshot();
+      if (action === 'hide') {
+        var rect = snapshot();
+        if (!rect || hidden) return false;
+        var nodes = [host].concat(Array.from(bridge.overlayNodes()).filter(function(node) { return node !== host; }));
+        hidden = { id: id, nodes: nodes.map(function(node) { return { node: node, display: node.style.display }; }) };
+        hidden.nodes.forEach(function(item) { item.node.style.display = 'none'; });
+        return rect;
+      }
+      if (action === 'restore' && hidden && hidden.id === id) {
+        hidden.nodes.forEach(function(item) { item.node.style.display = item.display; });
+        hidden = null;
+        return true;
+      }
+      return false;
+    };
+  }
+
+  var MAX_QUEUED_ADDITIVE_PICKS = 16;
+  var pendingAdditivePicks = [];
+  var hasAdditivePick = false;
+
+  // Never published on window: page code cannot swap the picker, its pick or its cleanup.
+  var grab = {
+    // Orca's palette moved, resized or closed: re-place the label for the hovered element.
+    setLabelAvoidArea: function(area) {
+      labelAvoidArea = area;
+      if (currentEl && selectedEl === null) updateHighlight(currentEl);
     },
-    // Re-run the hit-test's fallback: outline the element itself (an iframe nobody answered for).
-    highlightElement: function(el) { updateHighlight(el); },
     // Release pointer events while preserving the selection outline for the copy menu.
     freezeHighlight: function(selectionId) {
-      host.removeEventListener('mousemove', onPointerMove);
+      pendingAdditivePicks = [];
+      hasAdditivePick = false;
+      stopPointerInput();
       host.style.pointerEvents = 'none';
       host.style.cursor = 'default';
-      // Capture scrolls so selection tracking includes nested scroll containers.
-      selectedEl = currentEl;
-      if (!selectedEl) return;
-      // A DOM marker crosses isolated worlds without exposing the viewport bridge's token.
-      previousSelectedValue = selectedEl.getAttribute(selectedAttribute);
-      selectedValue = selectionId;
-      selectedEl.setAttribute(selectedAttribute, selectionId);
-      highlightBox.style.transition = 'none';
-      window.addEventListener('scroll', scheduleFrozenHighlight, true);
-      window.addEventListener('resize', scheduleFrozenHighlight, true);
-      if (typeof ResizeObserver === 'function') {
-        frozenResizeObserver = new ResizeObserver(scheduleFrozenHighlight);
-        frozenResizeObserver.observe(selectedEl, { box: 'border-box' });
-        // A scrollbar appearing narrows the page without a window resize.
-        if (selectedEl !== document.documentElement) {
-          frozenResizeObserver.observe(document.documentElement);
-        }
-      }
+      applyFrozenSelection(currentEl, selectionId);
     },
+    // Routes live clicks and queues rapid additive clicks arriving between awaitClick round-trips.
+    handlePickEvent: function(e) {
+      if (grab.onPick) {
+        grab.onPick(e);
+        return true;
+      }
+      if (selectedEl !== null || !hasAdditivePick || e.type !== 'click' || !(e.shiftKey || e.metaKey || e.ctrlKey)) {
+        return false;
+      }
+      if (!e.__orcaKeyboardPick) lastPointer = { x: e.clientX, y: e.clientY };
+      settleHover();
+      if (currentEl && isSelectableNavEl(currentEl) && pendingAdditivePicks.length < MAX_QUEUED_ADDITIVE_PICKS) {
+        pendingAdditivePicks.push(currentEl);
+      }
+      return true;
+    },
+    // Set by awaitClick to receive the next pick.
+    onPick: null,
+    cancelAwait: null,
     cleanup: function() {
-      host.removeEventListener('mousemove', onPointerMove);
+      pendingAdditivePicks = [];
+      hasAdditivePick = false;
+      stopPointerInput();
+      window.removeEventListener('toggle', raiseOverlay, true);
+      window.removeEventListener('fullscreenchange', raiseOverlay, true);
+      clearTempAdditiveMark();
       stopTrackingSelection();
+      resetDomNav();
+      currentEl = null;
+      if (hoverMarked) {
+        try { hoverMarked.removeAttribute("data-element-grab-hover"); } catch(e) {}
+      }
+      hoverMarked = null;
       try { host.remove(); } catch(e) {}
     }
   };
 
-  return api;
+  function resolveElementPick(el, isContext, isAdditive, resolve, reject) {
+    var payload;
+    try {
+      payload = extractPayload(el);
+    } catch (error) {
+      grab.cleanup();
+      reject(error instanceof Error ? error : new Error('Failed to extract element context'));
+      return;
+    }
+    var control = pickControl(el, payload, isContext, isAdditive);
+    if (isAdditive) {
+      hasAdditivePick = true;
+      clearTempAdditiveMark();
+      tempAdditiveMark = { el: el, value: payload.page.capturedAt, prev: el.getAttribute(selectedAttribute) };
+      el.setAttribute(selectedAttribute, payload.page.capturedAt);
+    } else {
+      grab.freezeHighlight(payload.page.capturedAt);
+    }
+    resolve(control);
+  }
+
+  var awaitCount = 0;
+  // Resolves with the pick's private control, or a cancellation marker.
+  function awaitClick() {
+    if (grab.cancelAwait) grab.cancelAwait(false);
+    return new Promise(function(resolve, reject) {
+      while (pendingAdditivePicks.length > 0) {
+        var queuedEl = pendingAdditivePicks.shift();
+        if (queuedEl && isSelectableNavEl(queuedEl)) {
+          currentEl = queuedEl;
+          updateHighlight(queuedEl);
+          resolveElementPick(queuedEl, false, true, resolve, reject);
+          return;
+        }
+      }
+      grab.onPick = function(e) {
+        grab.onPick = null;
+        grab.cancelAwait = null;
+        host.removeAttribute('data-element-grab-awaiting');
+        if (!e.__orcaKeyboardPick) lastPointer = { x: e.clientX, y: e.clientY };
+        settleHover();
+        var el = currentEl;
+        if (!el) {
+          grab.cleanup();
+          resolve({ __orcaCancelled: true });
+          return;
+        }
+        var isContext = e.type === 'contextmenu';
+        var isAdditive = !isContext && Boolean(e.shiftKey || e.metaKey || e.ctrlKey);
+        resolveElementPick(el, isContext, isAdditive, resolve, reject);
+      };
+      grab.cancelAwait = function(removeOverlay) {
+        grab.onPick = null;
+        grab.cancelAwait = null;
+        host.removeAttribute('data-element-grab-awaiting');
+        if (removeOverlay !== false) grab.cleanup();
+        resolve({ __orcaCancelled: true, __orcaPreserveOverlay: removeOverlay === false });
+      };
+      // Observable readiness for automation; not an authority for anything.
+      host.setAttribute('data-element-grab-awaiting', String(++awaitCount));
+    });
+  }
+
+  function control(action, argument) {
+    if (action === 'teardown') {
+      if (grab.cancelAwait) grab.cancelAwait();
+      else grab.cleanup();
+      return !host.isConnected;
+    }
+    // An async function returns an intrinsic Promise even when the page replaces global Promise.
+    if (action === 'awaitClick') return (async function() { return await awaitClick(); })();
+    if (action === 'cancelAwait') {
+      if (grab.cancelAwait) grab.cancelAwait(argument);
+      return true;
+    }
+    if (action === 'extractHover') {
+      settleHover();
+      if (!currentEl) return null;
+      try {
+        var hoverPayload = extractPayload(currentEl);
+        // Names the described element, so the preload pairs this payload only with the node it hit itself.
+        if (hoverMarked && hoverMarked !== currentEl) hoverMarked.removeAttribute("data-element-grab-hover");
+        currentEl.setAttribute("data-element-grab-hover", hoverPayload.page.capturedAt);
+        hoverMarked = currentEl;
+        return pickControl(currentEl, hoverPayload, false);
+      } catch (e) {
+        return null;
+      }
+    }
+    if (action === 'navigateDom') {
+      var seedEl = selectedEl || currentEl || (lastPointer ? hitAt(lastPointer.x, lastPointer.y) : null) || (tempAdditiveMark ? tempAdditiveMark.el : null);
+      var stepped = stepDomNav(argument, seedEl);
+      if (!stepped) return null;
+      updateHighlight(stepped);
+      try {
+        var navPayload = extractPayload(stepped);
+        if (hoverMarked && hoverMarked !== stepped) hoverMarked.removeAttribute("data-element-grab-hover");
+        stepped.setAttribute("data-element-grab-hover", navPayload.page.capturedAt);
+        hoverMarked = stepped;
+        if (selectedEl !== null) applyFrozenSelection(stepped, navPayload.page.capturedAt);
+        return pickControl(stepped, navPayload, false, false);
+      } catch (e) {
+        return null;
+      }
+    }
+    if (action === 'setLabelAvoidArea') {
+      grab.setLabelAvoidArea(argument);
+      return true;
+    }
+    return false;
+  }
+
+  // Extension addition for frame delegation: the hover label upstream's updateHighlight shows.
+  function describeElement(el) {
+    var rect = pickerFrameDom.rect(el, document, 'visible');
+    if (!rect) return null;
+    var tag = el.tagName.toLowerCase();
+    var role = el.getAttribute('role');
+    var text = getBoundedText(el, 40);
+    if (text.length > 40) text = sliceCodeUnits(text, 37) + '...';
+    var parts = [tag];
+    if (role) parts.push('role=' + role);
+    if (text) parts.push('"' + text + '"');
+    parts.push(Math.round(rect.width) + 'x' + Math.round(rect.height));
+    return { rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }, label: parts.join('  ') };
+  }
+
+  // Extension addition for frame delegation: outline a box the caller measured inside a frame
+  // (null hides it). Clears the hovered element, so the caller owns the target meanwhile.
+  function showDelegatedHighlight(rect, label) {
+    currentEl = null;
+    if (!rect) {
+      highlightBox.style.display = 'none';
+      hoverLabel.style.display = 'none';
+      return;
+    }
+    highlightBox.style.left = rect.x + 'px';
+    highlightBox.style.top = rect.y + 'px';
+    highlightBox.style.width = rect.width + 'px';
+    highlightBox.style.height = rect.height + 'px';
+    highlightBox.style.display = 'block';
+    hoverLabel.textContent = label;
+    hoverLabel.style.display = 'block';
+    var place = placeLabel({ x: rect.x, top: rect.y, bottom: rect.y + rect.height });
+    hoverLabel.style.left = place.left + 'px';
+    hoverLabel.style.top = place.top + 'px';
+  }
+
+  if (!withInput) return { extractPayload: extractPayload, describeElement: describeElement };
+
+  // Upstream evaluates to `control`; the extension also needs the element its overlay sits in, the
+  // raw extractor (the same one every pick and hover read uses) and the frame-delegation hooks.
+  return {
+    host: host,
+    control: control,
+    extractPayload: extractPayload,
+    describeElement: describeElement,
+    showDelegatedHighlight: showDelegatedHighlight,
+    // Outline `el` as a hover would (a frame nobody answered for).
+    highlightElement: function(el) { updateHighlight(el); },
+    // Freeze as a pick does, keeping a delegated outline: pointer input stops until teardown.
+    freezeHighlight: function(selectionId) { grab.freezeHighlight(selectionId); }
+  };
 }

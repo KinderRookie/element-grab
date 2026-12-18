@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { createBrowserUuid } from '@/lib/browser-uuid'
+import { createNonSecureContextUuid as createBrowserUuid } from '@/shared/non-secure-context-uuid'
 import { blitMarkupScene, renderCommittedLayer } from './markup-canvas-render'
 import { useMarkupKeyboardShortcuts, type PendingText } from './useMarkupKeyboardShortcuts'
 import { useMarkupPointerHandlers } from './useMarkupPointerHandlers'
@@ -20,19 +20,26 @@ import {
   DEFAULT_MARKUP_COLOR,
   DEFAULT_MARKUP_FONT_SIZE,
   DEFAULT_MARKUP_WIDTH,
+  setShapes,
+  type MarkupShape,
   type MarkupTool
 } from './markup-drawing-model'
 
 type Size = { width: number; height: number; dpr: number }
 
-// Owns the markup surface: document, active tool/style, the pending text box, and
-// the canvas paint effect. Committed shapes can be erased but not re-edited.
-export function useMarkupEditor(busy: boolean, onCancel: () => void) {
+// Own document, tool, pending text and paint state; committed shapes support erasure without re-editing.
+export function useMarkupEditor(
+  busy: boolean,
+  onCancel: () => void,
+  /** Strokes of a reopened drawing (Undo after a discard). */
+  initialShapes?: readonly MarkupShape[],
+  /** The page this drawing belongs to; Undo/Redo and Esc act only for keys that resolve to it. */
+  ownerPageId?: string
+) {
   const rootRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const textInputRef = useRef<HTMLInputElement | null>(null)
-  // Why: committed shapes are rasterized once into this offscreen layer; the live
-  // paint blits it instead of re-stroking every committed shape each pointermove.
+  // Cache committed raster ink so pointer moves do not re-stroke the document.
   const committedLayerRef = useRef<HTMLCanvasElement | null>(null)
   if (committedLayerRef.current === null) {
     committedLayerRef.current = document.createElement('canvas')
@@ -40,13 +47,15 @@ export function useMarkupEditor(busy: boolean, onCancel: () => void) {
 
   const [size, setSize] = useState<Size>({ width: 0, height: 0, dpr: 1 })
   const [{ doc, gesture }, setState] = useState<MarkupEditorState>(() => ({
-    doc: createMarkupDocument(),
+    // As one undoable step, so Undo and Clear work on a reopened drawing.
+    doc: initialShapes?.length
+      ? setShapes(createMarkupDocument(), [...initialShapes])
+      : createMarkupDocument(),
     gesture: null
   }))
   const drawing = gesture?.kind === 'draw' ? gesture.shape : null
   const erasedIds = gesture?.kind === 'erase' ? gesture.erasedIds : null
-  // Why: one list drives both the canvas and the export, so marks hidden by an
-  // in-flight erase can never end up in the copied PNG.
+  // Share visible ink with export so in-flight erasures cannot reappear in the copied PNG.
   const shapes = useMemo(
     () =>
       erasedIds && erasedIds.size > 0
@@ -66,11 +75,12 @@ export function useMarkupEditor(busy: boolean, onCancel: () => void) {
     if (!root) {
       return undefined
     }
+    const canvas = canvasRef.current
+    const layer = committedLayerRef.current
     const measure = () => {
       const rect = root.getBoundingClientRect()
       const dpr = window.devicePixelRatio || 1
-      // Why: bail on an unchanged measurement so an identical ResizeObserver/resize
-      // tick can't schedule a redundant repaint.
+      // Ignore identical measurements to avoid redundant paints.
       setSize((prev) =>
         prev.width === rect.width && prev.height === rect.height && prev.dpr === dpr
           ? prev
@@ -80,18 +90,23 @@ export function useMarkupEditor(busy: boolean, onCancel: () => void) {
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(root)
-    // Why: a monitor move changes devicePixelRatio without changing the element's
-    // CSS box, so ResizeObserver won't fire — window resize (which Chromium emits
-    // on dpr changes) re-measures the dpr so the canvas repaints at the new scale.
+    // Monitor DPR changes need window resize measurement; ResizeObserver sees only CSS size changes.
     window.addEventListener('resize', measure)
     return () => {
       observer.disconnect()
       window.removeEventListener('resize', measure)
+      if (layer) {
+        layer.width = 0
+        layer.height = 0
+      }
+      if (canvas) {
+        canvas.width = 0
+        canvas.height = 0
+      }
     }
   }, [])
 
-  // Rasterize committed shapes into the offscreen layer only when they (or the
-  // size) change — not on every in-progress pointermove.
+  // Re-rasterize only for ink/size changes, independent of in-progress pointer moves.
   useEffect(() => {
     const layer = committedLayerRef.current
     if (!layer) {
@@ -100,8 +115,7 @@ export function useMarkupEditor(busy: boolean, onCancel: () => void) {
     renderCommittedLayer(layer, shapes, size.width, size.height, size.dpr)
   }, [shapes, size])
 
-  // Blit the cached layer + the in-progress shape, coalesced to one paint per
-  // frame so a burst of pointermove events can't queue redundant full repaints.
+  // Coalesce pointermove bursts into one cached blit per frame.
   useEffect(() => {
     const canvas = canvasRef.current
     const layer = committedLayerRef.current
@@ -126,8 +140,7 @@ export function useMarkupEditor(busy: boolean, onCancel: () => void) {
   const undo = useCallback(() => setState(undoMarkup), [])
   const redo = useCallback(() => setState(redoMarkup), [])
   const clear = useCallback(() => {
-    // Why: also drop any open text input so a clear leaves a truly clean slate —
-    // otherwise a pending input blur can re-add text.
+    // Drop pending text too; a later input blur must not restore it after Clear.
     setPendingText(null)
     setState((state) => applyDocumentCommand(state, clearShapes))
   }, [])
@@ -137,7 +150,7 @@ export function useMarkupEditor(busy: boolean, onCancel: () => void) {
     return ctx ? textInkBox(ctx, shape) : null
   }, [])
 
-  useMarkupKeyboardShortcuts({ pendingText, setPendingText, undo, redo, onCancel })
+  useMarkupKeyboardShortcuts({ pendingText, setPendingText, undo, redo, onCancel, ownerPageId })
 
   const pointerHandlers = useMarkupPointerHandlers({
     busy,

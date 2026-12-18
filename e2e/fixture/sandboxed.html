@@ -11,6 +11,11 @@
   </head>
   <body>
     <h1 id="outer-title">Host page</h1>
+    <!-- A host-page control with a visible effect: its clicks must reach it once a frame pick ends. -->
+    <button id="outer-button" type="button" onclick="document.getElementById('outer-status').textContent = 'clicked'">
+      Host button
+    </button>
+    <span id="outer-status"></span>
     <!-- Like kdoc: rendered in a sandbox without allow-same-origin, so the frame's origin is opaque. -->
     <iframe
       id="doc-frame"

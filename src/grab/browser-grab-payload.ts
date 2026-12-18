@@ -1,9 +1,13 @@
+// Ported from Orca (MIT, (c) 2026 Lovecast Inc.): src/main/browser/element-grab/browser-grab-payload.ts.
+// Orca-only inputs are dropped: doc-preview grant URLs (named by file path there) and Kagi
+// private-session token redaction in the title (its own browser's navigation feature).
 import type { BrowserGrabPayload, BrowserGrabRect } from '@/shared/browser-grab-types'
 import {
   GRAB_BUDGET,
   GRAB_SAFE_ATTRIBUTE_NAMES,
   GRAB_SECRET_PATTERNS
 } from '@/shared/browser-grab-types'
+import { sliceAtCodeUnitLimit } from '@/shared/surrogate-safe-text-slice'
 
 const SAFE_GRAB_URL_PROTOCOLS = new Set(['http:', 'https:', 'file:'])
 
@@ -28,7 +32,7 @@ export function clampGrabPayload(raw: unknown): BrowserGrabPayload | null {
     if (str.length <= max) {
       return str
     }
-    return `${str.slice(0, max)} (truncated)`
+    return `${sliceAtCodeUnitLimit(str, max)} (truncated)`
   }
 
   const clampArray = (arr: unknown, maxEntries: number, maxEntryLength: number): string[] => {
@@ -128,6 +132,7 @@ export function clampGrabPayload(raw: unknown): BrowserGrabPayload | null {
     }
   }
 
+
   const accessibility = target.accessibility as Record<string, unknown> | null | undefined
   const computedStyles = target.computedStyles as Record<string, unknown> | null | undefined
 
@@ -140,7 +145,10 @@ export function clampGrabPayload(raw: unknown): BrowserGrabPayload | null {
       scrollX: safeNum(page.scrollX),
       scrollY: safeNum(page.scrollY),
       devicePixelRatio: safeNum(page.devicePixelRatio, 1),
-      capturedAt: safeStr(page.capturedAt, 100)
+      capturedAt: safeStr(page.capturedAt, GRAB_BUDGET.capturedAtMaxLength),
+      ...(typeof page.selectionId === 'string'
+        ? { selectionId: safeStr(page.selectionId, 200) }
+        : {})
     },
     target: {
       tagName: safeStr(target.tagName, 50),

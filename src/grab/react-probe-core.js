@@ -1,4 +1,5 @@
-// Ported from Orca (MIT, (c) 2026 Lovecast Inc.): src/main/browser/grab-guest-react-script.ts.
+// Ported from Orca (MIT, (c) 2026 Lovecast Inc.): src/main/browser/element-grab/grab-guest-react-script.ts
+// (fiber walk unchanged upstream through 7922f6f).
 // Runs in the page's MAIN world: React stores fibers as expando properties on DOM nodes, which
 // an isolated-world content script cannot see.
 /* eslint-disable */

@@ -4,7 +4,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { hover, invoke, readClipboardText, startHarness, type Harness } from './harness'
 
 // Byte-for-byte comparison against Orca itself: the same element is extracted by Orca's
-// original guest script + clamp + formatter (bundled from the Orca checkout in global-setup)
+// original guest ARM script + clamp + formatter (bundled from the Orca checkout in global-setup)
 // and by the extension, and the copied text must be identical.
 const parityBundle = path.resolve(import.meta.dirname, 'fixture/dist/orca-parity.js')
 const hasOrca = (() => {
@@ -48,17 +48,27 @@ async function orcaText(selector: string): Promise<string> {
         formatGrabPayloadAsText: (payload: unknown) => string
       }
     }).__orcaParity
+    // The ARM script evaluates to its private control and publishes nothing. Every pick and hover
+    // read goes through its extractPayload, but those hit-test the pointer; to read one exact
+    // element, the eval also hands that same closure function out (Orca's source is untouched).
+    const anchor = '  return function(action, argument) {'
+    if (!parity.armScript.includes(anchor)) {
+      throw new Error('Orca ARM script no longer ends with its control function')
+    }
+    const exposed = parity.armScript.replace(
+      anchor,
+      `  globalThis.__orcaParityExtract = extractPayload;\n${anchor}`
+    )
     // Orca runs this through webContents.executeJavaScript in the page's main world.
     // eslint-disable-next-line no-eval
-    ;(0, eval)(parity.armScript)
-    const grab = (window as unknown as {
-      __orcaGrab: { extractPayload: (el: Element) => unknown; cleanup: () => void }
-    }).__orcaGrab
+    const control = (0, eval)(exposed) as (action: string, argument?: unknown) => unknown
+    const scope = globalThis as unknown as { __orcaParityExtract?: (el: Element) => unknown }
     try {
-      const raw = grab.extractPayload(document.querySelector(selector)!)
+      const raw = scope.__orcaParityExtract!(document.querySelector(selector)!)
       return parity.formatGrabPayloadAsText(parity.clampGrabPayload(raw))
     } finally {
-      grab.cleanup()
+      delete scope.__orcaParityExtract
+      control('teardown')
     }
   }, selector)
 }
@@ -67,7 +77,7 @@ async function extensionText(selector: string): Promise<string> {
   await invoke(harness, page, 'grab')
   await hover(page, selector)
   await page.keyboard.press('c')
-  await expect(page.getByText('Copied', { exact: true })).toBeVisible()
+  await expect(page.getByRole('status').getByText('Copied', { exact: true })).toBeVisible()
   await page.keyboard.press('Escape')
   return readClipboardText(page)
 }

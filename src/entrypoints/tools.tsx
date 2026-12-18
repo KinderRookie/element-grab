@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { App, type AppController } from '@/ui/App'
 import { registerOwnHost, setUiHost } from '@/grab/own-ui'
 import { browserApi } from '@/grab/browser-api'
+import { treatDocumentAsAnnotatePage } from '@/annotate/annotate-esc-ownership'
 import {
   ELEMENT_GRAB_DISPOSE_EVENT,
   type ContentMessage,
@@ -59,6 +60,7 @@ export default defineUnlistedScript(() => {
   chrome.runtime.onMessage.addListener(onMessage)
 
   const host = document.createElement('element-grab-ui')
+  treatDocumentAsAnnotatePage(host.localName)
   host.style.cssText =
     'position:fixed;inset:0;width:0;height:0;z-index:2147483647;pointer-events:none;display:block;'
   registerOwnHost(host)
